@@ -1,0 +1,2187 @@
+"""Playwright DOM automation engine for LinkedIn Easy Apply, Naukri, and LinkedIn Referrals."""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import quote_plus
+
+from playwright.sync_api import BrowserContext, Page, sync_playwright
+
+from desktop_agent.jobs.resume import clean_resume_path, extract_resume_text
+from desktop_agent.jobs.tracker import JobProfile, JobTrackerDB
+from desktop_agent.llm.base import BaseLLMClient, ChatTurn
+from desktop_agent.logging_utils import RunRecorder
+
+
+_EXTRACT_MODAL_FIELDS_JS = r"""
+(rootSelector) => {
+  const candidates = Array.from(document.querySelectorAll(rootSelector));
+  const isVisible = el => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return (el.offsetParent !== null || el.open) && r.width > 0 && r.height > 0;
+  };
+  const root =
+    candidates.find(el => isVisible(el) && el.querySelector('form, input, select, fieldset')) ||
+    candidates.find(el => isVisible(el)) ||
+    candidates[0] ||
+    document;
+  const fields = [];
+  const seen = new Set();
+
+  const getLabel = (el) => {
+    if (el.id) {
+      const lbl = root.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+    }
+    const parentLabel = el.closest('label');
+    if (parentLabel && parentLabel.innerText.trim()) return parentLabel.innerText.trim();
+    const fs = el.closest('fieldset');
+    if (fs && fs.querySelectorAll('fieldset').length <= 1) {
+      const leg = fs.querySelector('legend, span[aria-hidden="true"], .fb-dash-form-element__label');
+      if (leg && leg.innerText.trim()) return leg.innerText.trim();
+    }
+    const dedicated = el.closest('.fb-dash-form-element, .jobs-easy-apply-form-element, .form-group');
+    if (dedicated && dedicated.querySelectorAll('input:not([type="hidden"]), select, textarea').length <= 1) {
+      const lbl = dedicated.querySelector('label, span.t-14, span.fb-dash-form-element__label');
+      if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+    }
+    let p = el.parentElement;
+    for (let depth = 0; p && p !== root && depth < 4; depth++, p = p.parentElement) {
+      if (p.querySelectorAll('input:not([type="hidden"]), select, textarea').length > 1) break;
+      const lbl = p.querySelector('label, span.t-14, span.fb-dash-form-element__label');
+      if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+    }
+    return el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name || '';
+  };
+
+  // Radio groups (fieldsets)
+  root.querySelectorAll('fieldset').forEach((fs, idx) => {
+    const radios = Array.from(fs.querySelectorAll('input[type="radio"]'));
+    if (!radios.length) return;
+    const label = getLabel(radios[0]).slice(0, 220);
+    const key = 'radio:' + label;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const checked = radios.find(r => r.checked);
+    const options = radios.map(r => {
+      const lbl = r.id ? root.querySelector(`label[for="${CSS.escape(r.id)}"]`) : r.closest('label');
+      return (lbl ? lbl.innerText.trim() : r.value).trim();
+    }).filter(Boolean);
+    fields.push({
+      id: `fs_${idx}`,
+      kind: 'radio',
+      label,
+      options,
+      value: checked ? (root.querySelector(`label[for="${CSS.escape(checked.id)}"]`)?.innerText.trim() || checked.value) : '',
+      selector: `fieldset:nth-of-type(${idx + 1})`
+    });
+  });
+
+  // Select dropdowns
+  root.querySelectorAll('select').forEach((sel, idx) => {
+    const label = getLabel(sel).slice(0, 220);
+    const options = Array.from(sel.options).map(o => o.text.trim()).filter(Boolean);
+    const val = sel.selectedIndex >= 0 ? (sel.options[sel.selectedIndex]?.text.trim() || '') : '';
+    fields.push({
+      id: `sel_${idx}`,
+      kind: 'select',
+      label,
+      options,
+      value: val,
+      name: sel.name || '',
+      elId: sel.id || ''
+    });
+  });
+
+  // Checkboxes (native input[type="checkbox"] OR custom role="checkbox"; skip Top Choice or Follow credits)
+  root.querySelectorAll('input[type="checkbox"], [role="checkbox"]').forEach((chk, idx) => {
+    const isRole = chk.getAttribute('role') === 'checkbox';
+    const isChecked = isRole ? (chk.getAttribute('aria-checked') === 'true') : Boolean(chk.checked);
+    const label = (getLabel(chk) || chk.innerText || '').trim().slice(0, 220);
+    if (!label || /follow\s+|top choice/i.test(label)) return;
+    if (isChecked) return;
+    fields.push({
+      id: `chk_${idx}`,
+      kind: 'checkbox',
+      label,
+      options: ['checked'],
+      value: isChecked ? 'checked' : '',
+      name: chk.name || '',
+      elId: chk.id || '',
+      isRoleCheckbox: isRole
+    });
+  });
+
+  // Text / number / tel / email / textarea
+  root.querySelectorAll('input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]):not([type="file"]):not([type="submit"]), textarea').forEach((inp, idx) => {
+    const r = inp.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) return;
+    const label = getLabel(inp).slice(0, 220);
+    const isCombobox = inp.getAttribute('role') === 'combobox' || Boolean(inp.getAttribute('aria-autocomplete'));
+    const containerText = (inp.closest('.fb-dash-form-element, .jobs-easy-apply-form-element, .form-group, div')?.innerText || '');
+    const mMax = containerText.match(/Maximum\s+(\d+)\s+characters/i) || containerText.match(/(\d+)\s*\/\s*(\d+)/);
+    const maxLen = inp.maxLength > 0 && inp.maxLength < 10000 ? inp.maxLength : (mMax ? parseInt(mMax[mMax.length - 1], 10) : 0);
+    fields.push({
+      id: `inp_${idx}`,
+      kind: inp.tagName.toLowerCase() === 'textarea' ? 'textarea' : (inp.type || 'text'),
+      label,
+      options: [],
+      value: (inp.value || '').trim(),
+      name: inp.name || '',
+      elId: inp.id || '',
+      isCombobox,
+      maxLen: maxLen || 0
+    });
+  });
+
+  // File inputs
+  root.querySelectorAll('input[type="file"]').forEach((inp, idx) => {
+    fields.push({
+      id: `file_${idx}`,
+      kind: 'file',
+      label: getLabel(inp).slice(0, 220) || 'Resume upload',
+      options: [],
+      value: inp.files?.length ? inp.files[0].name : '',
+      elId: inp.id || ''
+    });
+  });
+
+  return fields;
+}
+"""
+
+
+_EXTRACT_NAUKRI_CHAT_JS = r"""
+() => {
+  const drawer = document.querySelector('div[class*="chatbot"], div.chatbot_Drawer, div[class*="apply-questions"], div[role="dialog"]');
+  if (!drawer) return null;
+  const text = (drawer.innerText || '').trim();
+  const chips = Array.from(drawer.querySelectorAll('button, span[class*="chip"], label, li')).map(el => ({
+    tag: el.tagName.toLowerCase(),
+    text: (el.innerText || '').trim()
+  })).filter(x => x.text && x.text.length < 80);
+  const inputs = Array.from(drawer.querySelectorAll(
+    'input:not([type="hidden"]):not([type="file"]):not([type="radio"]):not([type="checkbox"]), textarea, [contenteditable="true"]'
+  )).filter(el => el.offsetParent !== null).map((el, i) => ({
+    idx: i,
+    placeholder: el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || '',
+    value: (el.value || el.innerText || '').trim(),
+    type: el.type || (el.isContentEditable ? 'contenteditable' : 'text')
+  }));
+  return { text: text.slice(-1200), chips: chips.slice(0, 20), inputs };
+}
+"""
+
+
+_NON_CANDIDATE_EXP_RE = re.compile(
+    r"\b(?:in\s+business|established|founded|legacy|serving\s+clients|industry\s+leader|years\s+old|celebrating|history|401k|notice\s+period|bond)\b",
+    re.IGNORECASE,
+)
+_OPTIONAL_EXP_RE = re.compile(
+    r"\b(?:preferred|nice\s+to\s+have|good\s+to\s+have|bonus|optional|advantage)\b",
+    re.IGNORECASE,
+)
+_EXP_RANGE_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(?:-|–|to)\s*(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\b",
+    re.IGNORECASE,
+)
+_EXP_MIN_PHRASE_RE = re.compile(
+    r"(?:minimum|min\.?|at\s+least|requires?|required|mandatory|must\s+have)\s+(?:of\s+)?(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\b",
+    re.IGNORECASE,
+)
+_EXP_PLUS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*\+\s*(?:years?|yrs?)\b", re.IGNORECASE)
+_EXP_OF_RE = re.compile(
+    r"(?:(?:experience|exp)\s*(?:of|:|-)?\s*(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\b|(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\s+(?:of\s+)?(?:[\w-]+\s+){0,3}(?:experience|exp)\b)",
+    re.IGNORECASE,
+)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b")
+_IGNORE_EMAIL_DOMAINS = {
+    "example.com", "example.org", "email.com", "domain.com",
+    "company.com", "test.com", "yourcompany.com", "sentry.io",
+}
+_IGNORE_EMAIL_LOCAL = {"noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "privacy", "abuse", "postmaster"}
+_HR_EMAIL_HINTS = ("hr", "recruit", "talent", "career", "hiring", "jobs", "people", "staffing", "resume", "apply")
+_STOPWORDS = {
+    "with", "in", "and", "or", "for", "of", "the", "to", "on", "at", "by", "a", "an",
+    "years", "year", "yrs", "yr", "exp", "experience", "india", "remote", "hybrid", "onsite",
+    "job", "jobs", "role", "opening", "position",
+}
+_GENERIC_ROLE_WORDS = {
+    "software", "engineer", "developer", "programmer", "full", "stack", "fullstack",
+    "backend", "back", "frontend", "front", "web", "senior", "junior", "associate",
+    "lead", "intern", "trainee", "specialist", "consultant", "analyst",
+}
+_UNRELATED_TITLE_RE = re.compile(
+    r"\b(?:talent\s+acquisition|recruiter|hr|human\s+resources|sales\s+executive|business\s+development|telecaller|bpo|marketing|accountant|teacher|nurse|driver|delivery)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_hr_emails(jd_text: str) -> list[str]:
+    """Extract and prioritize likely HR/recruiter emails from a job description."""
+    if not jd_text:
+        return []
+    seen: set[str] = set()
+    preferred: list[str] = []
+    other: list[str] = []
+    for raw in _EMAIL_RE.findall(jd_text):
+        email = raw.strip().rstrip(".,;:")
+        low = email.lower()
+        if low in seen or "@" not in low:
+            continue
+        local, domain = low.split("@", 1)
+        if domain in _IGNORE_EMAIL_DOMAINS or local in _IGNORE_EMAIL_LOCAL:
+            continue
+        if domain.endswith((".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js")):
+            continue
+        if domain in {"naukri.com", "linkedin.com"} and local in {"support", "help", "info", "feedback", "customercare", "grievance"}:
+            continue
+        seen.add(low)
+        if any(h in local for h in _HR_EMAIL_HINTS):
+            preferred.append(email)
+        else:
+            other.append(email)
+    return preferred + other
+
+
+def _parse_user_experience(raw: str) -> float | None:
+    m = re.search(r"(\d+(?:\.\d+)?)", raw or "")
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def _fmt_yr(val: float) -> str:
+    return str(int(val)) if val.is_integer() else f"{val:g}"
+
+
+def extract_required_experience_range(
+    text: str, listed_exp: str = ""
+) -> tuple[float, float | None, str] | None:
+    """Parse required experience years `(min_yrs, max_yrs_or_None, display_label)`."""
+    if listed_exp:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:-|–|to)\s*(\d+(?:\.\d+)?)", listed_exp, re.IGNORECASE)
+        if m:
+            lo, hi = float(m.group(1)), float(m.group(2))
+            if 0 <= lo <= hi <= 30:
+                return lo, hi, f"{_fmt_yr(lo)}-{_fmt_yr(hi)} yrs"
+        m2 = re.search(r"(\d+(?:\.\d+)?)\s*\+?", listed_exp)
+        if m2:
+            lo = float(m2.group(1))
+            if 0 <= lo <= 30:
+                return lo, None, f"{_fmt_yr(lo)}+ yrs"
+
+    if not text:
+        return None
+
+    candidates: list[tuple[float, float | None, str]] = []
+    for clause in re.split(r"[\n.!?;]+", text):
+        cl = clause.strip()
+        if not cl or _NON_CANDIDATE_EXP_RE.search(cl) or _OPTIONAL_EXP_RE.search(cl):
+            continue
+        masked_cl = _EXP_RANGE_RE.sub(" ", cl)
+        for m in _EXP_RANGE_RE.finditer(cl):
+            lo, hi = float(m.group(1)), float(m.group(2))
+            if 0 <= lo <= hi <= 30:
+                candidates.append((lo, hi, f"{_fmt_yr(lo)}-{_fmt_yr(hi)} yrs"))
+        for pat in (_EXP_MIN_PHRASE_RE, _EXP_PLUS_RE):
+            for m in pat.finditer(masked_cl):
+                lo = float(m.group(1))
+                if 0 < lo <= 30:
+                    candidates.append((lo, None, f"{_fmt_yr(lo)}+ yrs"))
+        for m in _EXP_OF_RE.finditer(masked_cl):
+            num = m.group(1) or m.group(2)
+            if num:
+                lo = float(num)
+                if 0 <= lo <= 30:
+                    candidates.append((lo, None, f"{_fmt_yr(lo)}+ yrs"))
+
+    if not candidates:
+        return None
+    # Use the lowest explicit minimum threshold so secondary "5+ yrs lead" clauses don't reject 2-yr roles
+    return min(candidates, key=lambda item: (item[0], 0 if item[1] is not None else 1))
+
+
+def _keyword_variants(token: str) -> list[str]:
+    t = token.strip().lower()
+    if t in {".net", "dotnet", "asp.net", "aspnet"}:
+        return [".net", "dotnet", "asp.net", "aspnet"]
+    if t in {"c#", "csharp"}:
+        return ["c#", "csharp"]
+    if t in {"vue", "vue.js", "vuejs"}:
+        return ["vue.js", "vuejs", "vue"]
+    if t in {"node", "node.js", "nodejs"}:
+        return ["node.js", "nodejs", "node"]
+    if t in {"react", "react.js", "reactjs"}:
+        return ["react.js", "reactjs", "react"]
+    if t in {"c++", "cpp"}:
+        return ["c++", "cpp"]
+    return [t]
+
+
+def _text_has_token(haystack_lower: str, token: str) -> bool:
+    for var in _keyword_variants(token):
+        if re.search(rf"(?<![a-z0-9]){re.escape(var)}(?![a-z0-9])", haystack_lower):
+            return True
+    return False
+
+
+_COMMON_RESUME_SKILLS = (
+    ".net", "c#", "sql", "react", "vue", "angular", "typescript", "javascript",
+    "python", "java", "node.js", "html", "css", "azure", "aws", "docker",
+    "git", "rest", "api", "mvc", "ef core", "entity framework", "postgresql",
+    "mysql", "mongodb", "linq", "blazor", "microservices",
+)
+
+
+def _extract_profile_skills(profile: JobProfile) -> list[str]:
+    skills: list[str] = []
+    seen: set[str] = set()
+    for tok in re.split(r"[\s,/|]+", profile.keywords or ""):
+        t = tok.strip().lower()
+        if not t or t in _STOPWORDS or re.fullmatch(r"\d+(?:\.\d+)?\+?", t) or t in _GENERIC_ROLE_WORDS:
+            continue
+        if t not in seen:
+            seen.add(t)
+            skills.append(t)
+    resume_low = (profile.resume_text or "").lower()
+    if resume_low:
+        for sk in _COMMON_RESUME_SKILLS:
+            if sk not in seen and _text_has_token(resume_low, sk):
+                seen.add(sk)
+                skills.append(sk)
+    return skills
+
+
+def evaluate_job_match(
+    job_title: str,
+    jd_text: str,
+    profile: JobProfile,
+    listed_exp: str = "",
+) -> tuple[bool, str]:
+    """Deterministic fallback check for relevance (keywords + resume skills) and experience."""
+    raw_tokens = [
+        tok.strip().lower()
+        for tok in re.split(r"[\s,/|]+", profile.keywords or "")
+        if tok.strip()
+    ]
+    meaningful = [t for t in raw_tokens if t not in _STOPWORDS and not re.fullmatch(r"\d+(?:\.\d+)?\+?", t)]
+    specific_skills = _extract_profile_skills(profile)
+    role_words = [t for t in meaningful if t in _GENERIC_ROLE_WORDS]
+
+    title_lower = (job_title or "").lower()
+    jd_clean = (jd_text or "").strip()
+    haystack = f"{title_lower}\n{jd_clean.lower()}"
+
+    if specific_skills:
+        title_has_skill = any(_text_has_token(title_lower, tok) for tok in specific_skills)
+        if not title_has_skill and _UNRELATED_TITLE_RE.search(title_lower):
+            return False, f"Irrelevant role title: {job_title}"
+        # If JD text is actually present, verify overlap with keywords or resume skills
+        if jd_clean and not any(_text_has_token(haystack, tok) for tok in specific_skills):
+            if not (role_words and any(_text_has_token(title_lower, rw) for rw in role_words)):
+                return False, f"Irrelevant job (no matching resume/keyword skills)"
+    elif role_words and jd_clean:
+        if not any(_text_has_token(haystack, tok) for tok in role_words):
+            return False, f"Irrelevant job (no role match for '{profile.keywords}')"
+
+    user_exp = _parse_user_experience(profile.experience_years)
+    if user_exp is not None:
+        req = extract_required_experience_range(f"{job_title}\n{jd_clean}", listed_exp=listed_exp)
+        if req is not None:
+            min_yrs, max_yrs, label = req
+            if user_exp < min_yrs:
+                return False, f"Experience mismatch: requires {label}, profile has {profile.experience_years} yrs"
+            if max_yrs is not None and user_exp > max_yrs:
+                return False, f"Experience mismatch: max {label}, profile has {profile.experience_years} yrs"
+
+    return True, "Relevant & experience matched"
+
+
+def score_job_with_ai(
+    llm: BaseLLMClient,
+    job_title: str,
+    company: str,
+    jd_text: str,
+    profile: JobProfile,
+    listed_exp: str = "",
+) -> dict[str, Any]:
+    """Compare JD against full candidate resume & experience using AI, returning match score & decision."""
+    resume_txt = (profile.resume_text or "").strip()
+    if not resume_txt and profile.resume_path:
+        resume_txt = extract_resume_text(profile.resume_path)
+        if resume_txt:
+            profile.resume_text = resume_txt
+
+    jd_clean = (jd_text or "").strip()
+    if len(jd_clean) >= 40:
+        prompt = f"""Compare this Job Description against the Candidate's FULL Resume and Experience.
+
+CANDIDATE:
+- Total Experience: {profile.experience_years} years
+- Target Keywords: {profile.keywords}
+- Extra Facts: {profile.extra_facts or 'None'}
+
+CANDIDATE RESUME:
+\"\"\"
+{resume_txt[:4500]}
+\"\"\"
+
+JOB POSTING:
+- Title: {job_title}
+- Company: {company}
+- Listed Experience: {listed_exp or 'Not listed separately'}
+- Job Description:
+\"\"\"
+{jd_clean[:5000]}
+\"\"\"
+
+SCORING & EXPERIENCE RULES:
+1. match_score (0-100): Score how well the candidate's RESUME skills, projects, and role fit this JD.
+   - 75-100: Strong/good match with resume stack/domain.
+   - 50-74: Reasonable transferable match (candidate knows the core stack/role even if some extra tools are nice-to-have).
+   - 0-49: Unrelated domain/role (e.g., HR, Sales, Mainframe COBOL, SAP, Civil) or completely different tech stack.
+2. experience_match (true/false): Compare required years of experience in JD vs Candidate's {profile.experience_years} years.
+   - True if JD specifies no years, or {profile.experience_years} fits inside the required range (or is within +/- 0.5 yr of minimum, e.g., 2 yrs fits "1-3 yrs", "2-4 yrs", "2+ yrs", "0-2 yrs").
+   - Ignore company age ("10+ years in business") and optional "nice to have" years.
+   - False if JD clearly requires noticeably more years (e.g., 4+ or 5-8 years when candidate has 2) or strictly fresher-only (<1 yr when candidate has 3+).
+
+Return STRICT JSON ONLY:
+{{"match_score": 0, "experience_match": true, "required_experience": "e.g. 1-3 yrs or Not specified", "matched_skills": ["skill1", "skill2"], "reason": "short 1-line explanation"}}"""
+
+        try:
+            resp = llm.generate(
+                "You are a technical recruiter matcher. Return strictly valid JSON only.",
+                [ChatTurn(role="user", text=prompt)],
+                [],
+            )
+            m = re.search(r"\{.*\}", (resp.text or "").strip(), re.DOTALL)
+            if m:
+                parsed = json.loads(m.group(0))
+                if isinstance(parsed, dict) and "match_score" in parsed:
+                    score = max(0, min(100, int(float(parsed["match_score"]))))
+                    exp_ok = bool(parsed.get("experience_match", True))
+                    req_exp = str(parsed.get("required_experience") or "Not specified").strip()
+                    skills = [str(s).strip() for s in (parsed.get("matched_skills") or []) if str(s).strip()]
+                    reason_text = str(parsed.get("reason") or "").strip()
+                    min_threshold = int(getattr(profile, "min_match_score", 50) or 50)
+
+                    if not exp_ok:
+                        return {
+                            "ok": False,
+                            "score": score,
+                            "reason": f"Experience mismatch ({req_exp} vs {profile.experience_years} yrs) — {reason_text}".strip(" —"),
+                            "matched_skills": skills,
+                        }
+                    if score < min_threshold:
+                        return {
+                            "ok": False,
+                            "score": score,
+                            "reason": f"Low resume match score {score}/100 (< {min_threshold}) — {reason_text}".strip(" —"),
+                            "matched_skills": skills,
+                        }
+                    skills_txt = ", ".join(skills[:5])
+                    detail = f"Score {score}/100" + (f" ({skills_txt})" if skills_txt else "") + (f" — {reason_text}" if reason_text else "")
+                    return {"ok": True, "score": score, "reason": detail, "matched_skills": skills}
+        except Exception:
+            pass
+
+    ok, fb_reason = evaluate_job_match(job_title, jd_clean, profile, listed_exp=listed_exp)
+    if ok:
+        skills = [sk for sk in _extract_profile_skills(profile) if _text_has_token(f"{job_title}\n{jd_clean}".lower(), sk)]
+        heuristic_score = min(90, 60 + len(skills) * 8) if skills else 65
+        return {"ok": True, "score": heuristic_score, "reason": f"Score {heuristic_score}/100 — {fb_reason}", "matched_skills": skills}
+    return {"ok": False, "score": 0, "reason": fb_reason, "matched_skills": []}
+
+
+def launch_persistent_browser(pw: Any, profile_dir: Path, headless: bool | None = None) -> BrowserContext:
+    """Launch persistent Chromium/Chrome across Windows desktop and Linux/AWS Docker containers."""
+    env_hl = os.getenv("PLAYWRIGHT_HEADLESS", "").strip().lower()
+    if headless is None:
+        if env_hl in {"1", "true", "yes"}:
+            headless = True
+        elif env_hl in {"0", "false", "no"}:
+            headless = False
+        else:
+            headless = sys.platform != "win32" and not os.getenv("DISPLAY")
+
+    args = ["--disable-blink-features=AutomationControlled"]
+    if sys.platform != "win32":
+        args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+
+    launch_kwargs: dict[str, Any] = {
+        "user_data_dir": str(profile_dir),
+        "headless": headless,
+        "viewport": {"width": 1366, "height": 820},
+        "args": args,
+    }
+    if sys.platform == "win32" and not headless:
+        try:
+            ctx = pw.chromium.launch_persistent_context(channel="chrome", **launch_kwargs)
+            ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+            return ctx
+        except Exception:
+            pass
+    ctx = pw.chromium.launch_persistent_context(**launch_kwargs)
+    ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+    return ctx
+
+
+class PlaywrightJobHunter:
+    """Drives Chrome via Playwright DOM for reliable job applications and LinkedIn referrals."""
+
+    def __init__(
+        self,
+        profile: JobProfile,
+        tracker: JobTrackerDB,
+        llm: BaseLLMClient,
+        recorder: RunRecorder,
+        stop_event: threading.Event,
+        on_event: Callable[[dict[str, Any]], None],
+        ask_user_callback: Callable[[str], str],
+        profile_dir: str | Path | None = None,
+        user_id: str = "default",
+    ):
+        self.profile = profile
+        self.tracker = tracker
+        self.llm = llm
+        self.recorder = recorder
+        self.stop_event = stop_event
+        self.on_event = on_event
+        self.ask_user_callback = ask_user_callback
+        self.user_id = (user_id or "default").strip() or "default"
+        resolved_dir = (
+            Path(profile_dir)
+            if profile_dir is not None
+            else (Path("data/browser_profile") if self.user_id == "default" else Path("data/browser_profiles") / self.user_id)
+        )
+        self.profile_dir = resolved_dir.resolve()
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        self.qa_cache: dict[str, str] = {}
+        self.step = 0
+
+    def _human_pause(self, page: Page, low_ms: int = 900, high_ms: int = 2100) -> None:
+        page.wait_for_timeout(random.randint(low_ms, high_ms))
+
+    def _log(self, message: str, event_type: str = "observation", **extra: Any) -> None:
+        self.step += 1
+        payload = {"type": event_type, "step": self.step, "human": message, **extra}
+        self.recorder.log_event(event_type, self.step, payload)
+        self.on_event(payload)
+
+    def _snap(self, page: Page, label: str = "") -> None:
+        try:
+            img = page.screenshot(type="jpeg", quality=75)
+            rel = self.recorder.save_screenshot(self.step + 1, img, suffix="pw")
+            self._log(
+                f"Step {self.step + 1} • {label or page.title() or 'Browser'}",
+                event_type="observation",
+                active_window=page.title(),
+                ui_element_count=0,
+                screenshot=rel,
+            )
+        except Exception:
+            if label:
+                self._log(label)
+
+    def _ask_user(self, question: str) -> str:
+        norm_q = question.strip().lower()
+        if norm_q in self.qa_cache:
+            return self.qa_cache[norm_q]
+        self._log(f'Asked user: "{question}"', event_type="observation")
+        answer = self.ask_user_callback(question)
+        if answer and not answer.startswith("[User stopped"):
+            self.qa_cache[norm_q] = answer.strip()
+        return answer
+
+    def _resolve_field_answers(self, fields: list[dict[str, Any]]) -> dict[str, str]:
+        """Use resume + profile (and ask_user if uncertain) to answer unfilled form fields."""
+        unfilled: list[dict[str, Any]] = []
+        for f in fields:
+            if f["kind"] == "file":
+                continue
+            val = (f.get("value") or "").strip()
+            max_len = int(f.get("maxLen") or 0)
+            if f["kind"] == "select" and (
+                val.lower() in {"", "select an option", "-- select --", "month", "year", "day", "select"}
+                or val.lower().startswith("select ")
+            ):
+                unfilled.append(f)
+            elif f["kind"] == "radio" and not val:
+                unfilled.append(f)
+            elif f["kind"] == "checkbox" and not val:
+                unfilled.append(f)
+            elif f["kind"] in {"text", "number", "tel", "email", "textarea"} and (
+                not val or (max_len > 0 and len(val) > max_len)
+            ):
+                unfilled.append(f)
+
+        if not unfilled:
+            return {}
+
+        resolved: dict[str, str] = {}
+        remaining: list[dict[str, Any]] = []
+        for f in unfilled:
+            qkey = (f.get("label") or "").strip().lower()
+            if qkey in self.qa_cache:
+                resolved[f["id"]] = self.qa_cache[qkey]
+            else:
+                remaining.append(f)
+
+        if not remaining:
+            return resolved
+
+        resume_txt = (self.profile.resume_text or "").strip()
+        if not resume_txt and self.profile.resume_path:
+            resume_txt = extract_resume_text(self.profile.resume_path)
+            if resume_txt:
+                self.profile.resume_text = resume_txt
+
+        if self.profile.auto_fill_all:
+            mode_rules = f"""- AUTO-FILL MODE IS ENABLED: You MUST fill EVERY field yourself. NEVER return "questions_for_user" (keep "questions_for_user": []).
+- Derive answers from the Candidate Profile, Resume, and Extra Facts:
+  * Years of experience with a skill/technology: if present in Skills/Resume, use "{self.profile.experience_years}" (or matching duration from resume); if NOT in resume, answer "0" (or "No" for yes/no).
+  * Expected CTC / Salary: use "{self.profile.expected_ctc}" (if asked in full INR use 1200000 for 12 LPA; if asked monthly INR use 100000; if asked yearly USD ~14400 or monthly USD ~1200).
+  * Current CTC: use "{self.profile.current_ctc or '0'}" if numeric required, or extract from resume if mentioned.
+  * Notice period: "{self.profile.notice_period_days}" days (or closest option like "30 days" / "1 month").
+  * Location / City / Phone / Email / Name / Education: extract directly from the Resume Excerpt above or "{self.profile.locations}".
+  * Relocation / Hybrid / Onsite / Shifts / Legally authorized / Background check: answer "Yes" (or positive option).
+  * EEO / Diversity / Gender / Veteran / Disability: pick "Decline to self-identify" / "Prefer not to say" if available.
+- For "select" or "radio" fields, "value" MUST exactly match one of the provided "options"."""
+        else:
+            mode_rules = """- NEVER invent facts not in the Candidate Profile or Resume.
+- If a field is NOT clearly known from the profile/resume, add it to "questions_for_user" instead of guessing.
+- For "select" or "radio" fields, "value" MUST exactly match one of the provided "options"."""
+
+        prompt = f"""You are filling out a job application form on behalf of the candidate.
+CANDIDATE PROFILE:
+- Experience: {self.profile.experience_years} years
+- Skills / Keywords: {self.profile.keywords}
+- Expected CTC: {self.profile.expected_ctc}
+- Current CTC: {self.profile.current_ctc or 'Not specified'}
+- Notice Period (days): {self.profile.notice_period_days}
+- Preferred Locations: {self.profile.locations}
+- Extra Facts: {self.profile.extra_facts or 'None'}
+
+RESUME CONTENT:
+\"\"\"
+{resume_txt[:6000] or '(Not available)'}
+\"\"\"
+
+FORM FIELDS TO FILL (JSON):
+{json.dumps(remaining, ensure_ascii=False, indent=2)}
+
+RULES:
+{mode_rules}
+- Return ONLY valid JSON with this exact schema:
+{{
+  "answers": {{
+    "<field_id>": {{"status": "ok", "value": "<string>"}}
+  }},
+  "questions_for_user": [
+    {{"field_id": "<field_id>", "question": "<concise question>"}}
+  ]
+}}"""
+
+        resp = self.llm.generate(
+            "Return strictly valid JSON only. No markdown fences.",
+            [ChatTurn(role="user", text=prompt)],
+            [],
+        )
+        raw = (resp.text or "").strip()
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not match:
+            return resolved
+        try:
+            data = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return resolved
+
+        for fid, item in (data.get("answers") or {}).items():
+            if isinstance(item, dict) and item.get("status") == "ok" and item.get("value") is not None:
+                resolved[fid] = str(item["value"])
+
+        for qobj in data.get("questions_for_user") or []:
+            if self.profile.auto_fill_all:
+                break
+            fid = qobj.get("field_id")
+            qtext = (qobj.get("question") or "").strip()
+            if not fid or not qtext or self.stop_event.is_set():
+                continue
+            field_meta = next((f for f in remaining if f["id"] == fid), None)
+            opts_hint = ""
+            if field_meta and field_meta.get("options"):
+                opts_hint = f" (Options: {', '.join(field_meta['options'][:8])})"
+            ans = self._ask_user(f"{qtext}{opts_hint}")
+            if ans and not ans.startswith("[User stopped"):
+                resolved[fid] = ans
+                if field_meta and field_meta.get("label"):
+                    self.qa_cache[field_meta["label"].strip().lower()] = ans
+        return resolved
+
+    def _fill_modal_fields(self, page: Page, root_selector: str, fields: list[dict[str, Any]], answers: dict[str, str]) -> None:
+        modal = page.locator(root_selector).first
+        if modal.count() == 0:
+            return
+        resume_file = clean_resume_path(self.profile.resume_path) if self.profile.resume_path else None
+        for f in fields:
+            if f["kind"] == "file" and resume_file and resume_file.exists():
+                try:
+                    loc = modal.locator("input[type='file']").first
+                    if loc.count() > 0:
+                        loc.set_input_files(str(resume_file), timeout=5000)
+                        self._log(f"Uploaded resume: {resume_file.name}")
+                except Exception:
+                    pass
+
+        if not answers:
+            return
+
+        for f in fields:
+            if f["id"] not in answers:
+                continue
+            val = str(answers[f["id"]]).strip()
+            max_len = int(f.get("maxLen") or 0)
+            if max_len > 0 and len(val) > max_len:
+                val = val[: max(1, max_len - 3)].rsplit(" ", 1)[0] if max_len > 20 else val[:max_len]
+            el_id = str(f.get("elId") or "").replace('"', '\\"')
+            try:
+                if f["kind"] == "select":
+                    sel = modal.locator(f'[id="{el_id}"]') if el_id else modal.locator("select").nth(int(f["id"].split("_")[1]))
+                    try:
+                        sel.select_option(label=val, timeout=3500)
+                    except Exception:
+                        for opt in f.get("options", []):
+                            if val.lower() in opt.lower() or opt.lower() in val.lower():
+                                sel.select_option(label=opt, timeout=3500)
+                                break
+                elif f["kind"] == "radio":
+                    fs = modal.locator("fieldset").nth(int(f["id"].split("_")[1]))
+                    matched = False
+                    for opt in f.get("options", []):
+                        if val.lower() == opt.lower() or val.lower() in opt.lower():
+                            lbl = fs.locator("label", has_text=opt).first
+                            if lbl.count() > 0:
+                                try:
+                                    lbl.click(timeout=3500)
+                                except Exception:
+                                    lbl.click(force=True, timeout=3500)
+                                matched = True
+                                break
+                    if not matched and f.get("options"):
+                        lbl_first = fs.locator("label").first
+                        try:
+                            lbl_first.click(timeout=3500)
+                        except Exception:
+                            lbl_first.click(force=True, timeout=3500)
+                elif f["kind"] == "checkbox":
+                    if val.lower() in {"true", "yes", "checked", "1", "on"} or not val:
+                        self._check_control(page, modal, el_id=el_id, label=f.get("label", ""), fallback_idx=int(f["id"].split("_")[1]))
+                else:
+                    idx = int(f["id"].split("_")[1])
+                    inp = (
+                        modal.locator(f'[id="{el_id}"]')
+                        if el_id
+                        else modal.locator(
+                            "input:not([type='hidden']):not([type='radio']):not([type='checkbox']):not([type='file']):not([type='submit']), textarea"
+                        ).nth(idx)
+                    )
+                    inp.fill(val, timeout=3500)
+                    if f.get("isCombobox"):
+                        page.wait_for_timeout(600)
+                        try:
+                            inp.press("ArrowDown")
+                            page.wait_for_timeout(200)
+                            inp.press("Enter")
+                        except Exception:
+                            pass
+            except Exception:
+                continue
+
+    def _click_locator_robust(self, page: Page, loc: Any) -> bool:
+        """Click via Playwright normal click, then force click, then raw mouse coordinates if intercepted."""
+        try:
+            loc.scroll_into_view_if_needed(timeout=2000)
+        except Exception:
+            pass
+        try:
+            loc.click(timeout=3500)
+            return True
+        except Exception:
+            pass
+        try:
+            loc.click(force=True, timeout=3500)
+            return True
+        except Exception:
+            pass
+        try:
+            box = loc.bounding_box()
+            if box and box["width"] > 0 and box["height"] > 0:
+                page.mouse.click(box["x"] + min(18.0, box["width"] / 2.0), box["y"] + box["height"] / 2.0)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _check_control(self, page: Page, scope: Any, el_id: str = "", label: str = "", fallback_idx: int = 0) -> bool:
+        """Check custom/hidden checkboxes (like LinkedIn 'I consent') via check(), label click, mouse click, and JS fallback."""
+        chk = (
+            scope.locator(f'[id="{el_id}"]')
+            if el_id
+            else scope.locator("input[type='checkbox'], [role='checkbox']").nth(fallback_idx)
+        )
+        if chk.count() > 0:
+            try:
+                chk.check(force=True, timeout=2500)
+                if chk.is_checked():
+                    return True
+            except Exception:
+                pass
+        if el_id:
+            lbl_for = scope.locator(f'label[for="{el_id}"]').first
+            if lbl_for.count() > 0 and self._click_locator_robust(page, lbl_for):
+                return True
+        if label:
+            lbl_pat = re.compile(re.escape(label[:60]), re.IGNORECASE)
+            lbl_loc = scope.locator("label:visible, [role='checkbox']:visible").filter(has_text=lbl_pat).first
+            if lbl_loc.count() == 0:
+                lbl_loc = page.locator("label:visible, [role='checkbox']:visible").filter(has_text=lbl_pat).first
+            if lbl_loc.count() > 0 and self._click_locator_robust(page, lbl_loc):
+                return True
+        if chk.count() > 0:
+            try:
+                chk.evaluate(
+                    "el => { if ('checked' in el) el.checked = true; el.click(); el.dispatchEvent(new Event('change', {bubbles: true})); el.dispatchEvent(new Event('input', {bubbles: true})); }"
+                )
+                return True
+            except Exception:
+                pass
+        return False
+
+    def _ask_ai_recovery_action(
+        self,
+        page: Page,
+        stage: str,
+        job_title: str,
+        company: str,
+        problem: str,
+        fields: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """When automation gets stuck, send full DOM + screenshot context to the AI and execute its recovery plan."""
+        img_bytes: bytes | None = None
+        try:
+            raw_img = page.screenshot(type="jpeg", quality=72)
+            if isinstance(raw_img, (bytes, bytearray)):
+                img_bytes = bytes(raw_img)
+        except Exception:
+            pass
+
+        dom_ctx: dict[str, Any] = {"url": str(getattr(page, "url", "") or "")}
+        try:
+            eval_res = page.evaluate(
+                r"""() => {
+                    const vis = (el) => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    };
+                    const errors = [];
+                    for (const el of document.querySelectorAll('[role="alert"], .artdeco-inline-feedback__message, p[class*="error"], div[class*="error"]')) {
+                        if (vis(el)) {
+                            const t = (el.innerText || '').trim();
+                            if (t && t.length < 240) errors.push(t);
+                        }
+                    }
+                    const buttons = [];
+                    for (const b of document.querySelectorAll('button, a[role="button"], input[type="submit"]')) {
+                        if (!vis(b)) continue;
+                        const r = b.getBoundingClientRect();
+                        const t = (b.innerText || b.value || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+                        const aria = (b.getAttribute('aria-label') || '').trim().slice(0, 80);
+                        if (!t && !aria) continue;
+                        buttons.push({ text: t, aria, disabled: Boolean(b.disabled), x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) });
+                        if (buttons.length >= 25) break;
+                    }
+                    const inputs = [];
+                    for (const inp of document.querySelectorAll('input:not([type="hidden"]), select, textarea, [role="checkbox"], [role="radio"]')) {
+                        const isChkOrRadio = inp.type === 'checkbox' || inp.type === 'radio' || inp.getAttribute('role') === 'checkbox' || inp.getAttribute('role') === 'radio';
+                        const lblEl = (inp.labels && inp.labels[0]) || (inp.id ? document.querySelector(`label[for="${CSS.escape(inp.id)}"]`) : inp.closest('label'));
+                        const rectEl = vis(inp) ? inp : (lblEl && vis(lblEl) ? lblEl : null);
+                        if (!rectEl && !isChkOrRadio) continue;
+                        const r = (rectEl || inp).getBoundingClientRect();
+                        if (r.width === 0 && r.height === 0 && !lblEl) continue;
+                        const lr = (lblEl || rectEl || inp).getBoundingClientRect();
+                        const lbl = (lblEl ? lblEl.innerText : (inp.getAttribute('aria-label') || inp.placeholder || inp.innerText || inp.name || '')).trim().replace(/\s+/g, ' ').slice(0, 80);
+                        const checked = inp.getAttribute('role') ? (inp.getAttribute('aria-checked') === 'true') : Boolean(inp.checked);
+                        inputs.push({ tag: inp.tagName.toLowerCase(), type: inp.type || inp.getAttribute('role') || '', label: lbl, value: (inp.value || '').slice(0, 60), checked, x: Math.round(lr.left + Math.min(20, lr.width/2)), y: Math.round(lr.top + lr.height/2) });
+                        if (inputs.length >= 25) break;
+                    }
+                    const labels = [];
+                    for (const l of document.querySelectorAll('dialog[open] label, div.jobs-easy-apply-modal label, div[role="dialog"] label')) {
+                        if (!vis(l)) continue;
+                        const r = l.getBoundingClientRect();
+                        const t = (l.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+                        if (t) labels.push({ text: t, x: Math.round(r.left + Math.min(18, r.width/2)), y: Math.round(r.top + r.height/2) });
+                        if (labels.length >= 20) break;
+                    }
+                    const activeModal = document.querySelector('dialog[open], div.jobs-easy-apply-modal, div[class*="chatbot"], div[role="dialog"]');
+                    const viewTxt = ((activeModal || document.body)?.innerText || '').trim().slice(0, 2600);
+                    return { url: location.href, title: document.title, errors: errors.slice(0, 8), buttons, inputs, labels, viewText: viewTxt };
+                }"""
+            )
+            if isinstance(eval_res, dict):
+                dom_ctx = eval_res
+        except Exception:
+            pass
+
+        prompt = f"""Job application automation got STUCK. Inspect the screenshot + live page state and tell Playwright what concrete recovery steps to perform right now to complete the application.
+
+CONTEXT:
+- Stage: {stage}
+- Job: {job_title} at {company}
+- What went wrong: {problem}
+
+CANDIDATE PROFILE:
+- Experience: {self.profile.experience_years} years | Keywords: {self.profile.keywords}
+- Expected CTC: {self.profile.expected_ctc} | Current CTC: {self.profile.current_ctc or '0'} | Notice: {self.profile.notice_period_days} days
+- Location: {self.profile.locations} | Extra Facts: {self.profile.extra_facts or 'None'}
+- Resume Excerpt: {(self.profile.resume_text or '')[:1800]}
+
+EXTRACTED FORM FIELDS:
+{json.dumps(fields or [], ensure_ascii=False, indent=2)[:1800]}
+
+LIVE DOM SNAPSHOT:
+{json.dumps(dom_ctx, ensure_ascii=False, indent=2)[:3500]}
+
+SUPPORTED ACTION TYPES (choose up to 3 minimal concrete steps):
+- {{"type": "fill_by_label", "label": "<exact/partial field label>", "value": "<answer from profile/resume>"}}
+- {{"type": "select_option", "label": "<field label>", "value": "<option text>"}}
+- {{"type": "check", "label": "<checkbox label>"}}
+- {{"type": "click_text", "text": "<visible button or option text>"}}
+- {{"type": "click_xy", "x": <int>, "y": <int>}}
+- {{"type": "press_key", "key": "Enter|ArrowDown|Tab|Escape"}}
+- {{"type": "scroll", "delta_y": 350}}
+
+Return STRICT JSON ONLY:
+{{
+  "analysis": "<concise 1-sentence diagnosis>",
+  "status": "recover" | "done_submitted" | "give_up",
+  "actions": [ ... ]
+}}"""
+
+        self._log(f"Asking AI recovery for {job_title} ({stage}): {problem}")
+        try:
+            resp = self.llm.generate(
+                "You are an expert browser-automation recovery agent. Return strictly valid JSON only.",
+                [ChatTurn(role="user", text=prompt, image_bytes=img_bytes)],
+                [],
+            )
+            raw_txt = (resp.text or "").strip()
+            m = re.search(r"\{.*\}", raw_txt, re.DOTALL)
+            if not m:
+                if raw_txt:
+                    self._log(f"AI Recovery ({job_title}): non-JSON reply: {raw_txt[:140]}")
+                return {"status": "none", "analysis": "", "executed": 0}
+            plan = json.loads(m.group(0))
+        except Exception as exc:
+            self._log(f"AI recovery error ({job_title}): {exc}")
+            return {"status": "none", "analysis": "", "executed": 0}
+
+        if not isinstance(plan, dict) or "status" not in plan:
+            return {"status": "none", "analysis": "", "executed": 0}
+
+        status = str(plan.get("status") or "recover").strip().lower()
+        analysis = str(plan.get("analysis") or "").strip()
+        if analysis:
+            self._log(f"AI Recovery ({job_title}): {analysis}")
+
+        if status in {"done_submitted", "give_up"}:
+            return {"status": status, "analysis": analysis, "executed": 0}
+
+        executed = 0
+        for act in (plan.get("actions") or [])[:4]:
+            if not isinstance(act, dict) or self.stop_event.is_set():
+                continue
+            atype = str(act.get("type") or "").strip().lower()
+            try:
+                if atype == "click_text":
+                    txt = str(act.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    pat = re.compile(re.escape(txt), re.IGNORECASE)
+                    target = page.locator("dialog[open], div.jobs-easy-apply-modal, div[class*='chatbot'], div[role='dialog']").first
+                    scope = target if target.count() > 0 else page
+                    btn = scope.locator("button:visible, a:visible, label:visible, span[role='button']:visible, div[role='button']:visible, [role='checkbox']:visible, [role='radio']:visible").filter(has_text=pat).first
+                    if btn.count() == 0:
+                        btn = page.locator("button:visible, a:visible, label:visible, [role='checkbox']:visible").filter(has_text=pat).first
+                    if btn.count() > 0 and self._click_locator_robust(page, btn):
+                        executed += 1
+                elif atype == "click_xy":
+                    x, y = int(act.get("x", 0)), int(act.get("y", 0))
+                    if x > 0 and y > 0:
+                        page.mouse.click(x, y)
+                        executed += 1
+                elif atype == "fill_by_label":
+                    lbl = str(act.get("label") or "").strip()
+                    val = str(act.get("value") or "").strip()
+                    if lbl:
+                        loc = page.get_by_label(lbl, exact=False).first
+                        if loc.count() == 0:
+                            loc = page.get_by_placeholder(lbl, exact=False).first
+                        if loc.count() > 0:
+                            try:
+                                loc.fill(val, timeout=3000)
+                            except Exception:
+                                if self._click_locator_robust(page, loc):
+                                    page.keyboard.press("Control+a")
+                                    page.keyboard.type(val)
+                            page.wait_for_timeout(300)
+                            try:
+                                is_cb = loc.get_attribute("role") == "combobox" or bool(loc.get_attribute("aria-autocomplete"))
+                                if is_cb:
+                                    page.wait_for_timeout(400)
+                                    loc.press("ArrowDown")
+                                    page.wait_for_timeout(150)
+                                    loc.press("Enter")
+                            except Exception:
+                                pass
+                            executed += 1
+                elif atype == "select_option":
+                    lbl = str(act.get("label") or "").strip()
+                    val = str(act.get("value") or "").strip()
+                    if lbl and val:
+                        loc = page.get_by_label(lbl, exact=False).first
+                        if loc.count() > 0:
+                            loc.select_option(label=val, timeout=3000)
+                            executed += 1
+                elif atype == "check":
+                    lbl = str(act.get("label") or "").strip()
+                    target = page.locator("dialog[open], div.jobs-easy-apply-modal, div[class*='chatbot'], div[role='dialog']").first
+                    scope = target if target.count() > 0 else page
+                    if lbl and self._check_control(page, scope, label=lbl):
+                        executed += 1
+                    else:
+                        loc = page.get_by_label(lbl, exact=False).first if lbl else None
+                        if loc and loc.count() > 0:
+                            try:
+                                loc.check(force=True, timeout=3000)
+                                executed += 1
+                            except Exception:
+                                pass
+                elif atype == "press_key":
+                    key = str(act.get("key") or "Enter").strip()
+                    page.keyboard.press(key)
+                    executed += 1
+                elif atype == "scroll":
+                    dy = int(act.get("delta_y", 350))
+                    page.evaluate(
+                        """(dy) => {
+                            const m = document.querySelector('dialog[open] div[class*="content"], dialog[open], div.jobs-easy-apply-modal, div[class*="chatbot"]');
+                            if (m && m.scrollHeight > m.clientHeight) m.scrollBy(0, dy);
+                            else window.scrollBy(0, dy);
+                        }""",
+                        dy,
+                    )
+                    executed += 1
+                page.wait_for_timeout(500)
+            except Exception:
+                continue
+
+        if executed > 0:
+            self._log(f"AI Recovery executed {executed} action(s) for {job_title}")
+        else:
+            self._log(f"AI Recovery executed 0 action(s) for {job_title} (plan actions: {plan.get('actions')})")
+        return {"status": status, "analysis": analysis, "executed": executed}
+
+    def _ensure_linkedin_login(self, page: Page) -> bool:
+        page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=30000)
+        self._human_pause(page, 1800, 2800)
+        if "/login" in page.url or "/checkpoint" in page.url or page.locator("input[name='session_key']").count() > 0:
+            self._log("LinkedIn login required — asking user to sign in.")
+            self._ask_user(
+                "Please sign in to LinkedIn in the opened Chrome browser window (and finish any 2FA/CAPTCHA), then reply 'done' to continue."
+            )
+            page.wait_for_timeout(1500)
+        return "/login" not in page.url
+
+    def _dismiss_linkedin_modal(self, page: Page) -> None:
+        """Best-effort fast dismiss of any open LinkedIn modal/dialog."""
+        try:
+            modal = page.locator("dialog[open]:visible, dialog:visible, div[role='dialog']:visible").first
+            if modal.count() == 0:
+                return
+            dismiss = modal.locator("button[aria-label='Dismiss'], button[aria-label='Close'], button:has-text('Dismiss')").first
+            if dismiss.count() > 0 and dismiss.is_visible():
+                dismiss.click(timeout=2000)
+                page.wait_for_timeout(300)
+                discard = page.locator("button:has-text('Discard'):visible").first
+                if discard.count() > 0 and discard.is_visible():
+                    discard.click(timeout=2000)
+        except Exception:
+            pass
+
+    def _invite_from_current_page(
+        self,
+        page: Page,
+        role_cat: str,
+        company_name: str,
+        job_title: str,
+        remaining_limit: int,
+        attempted_keys: set[str],
+        deadline: float,
+    ) -> tuple[int, bool]:
+        """Send up to `remaining_limit` Connect invitations from the currently open LinkedIn page."""
+        sent_now = 0
+        consecutive_failures = 0
+        for _attempt in range(10):
+            if sent_now >= remaining_limit or self.stop_event.is_set() or time.monotonic() > deadline:
+                break
+            if consecutive_failures >= 2:
+                break
+
+            connect_btns = page.locator("button[aria-label^='Invite ']:visible, button:text-is('Connect'):visible")
+            btn_total = min(connect_btns.count(), 12)
+            target_btn = None
+            person_name = "Colleague"
+            prof_url = ""
+            btn_key = ""
+
+            for idx in range(btn_total):
+                try:
+                    cand = connect_btns.nth(idx)
+                    if not cand.is_visible():
+                        continue
+                    aria_lbl = (cand.get_attribute("aria-label", timeout=2000) or "").strip()
+                    m_inv = re.match(r"Invite\s+(.+?)\s+to connect", aria_lbl, re.IGNORECASE)
+                    if m_inv:
+                        cand_name = m_inv.group(1).strip()
+                        cand_href = ""
+                    else:
+                        card_info = cand.evaluate(
+                            r"""(el) => {
+                                const card = el.closest('li, div[data-view-name], div[componentkey], div[role="listitem"]') || el.parentElement?.parentElement;
+                                if (!card) return { name: '', href: '' };
+                                const a = card.querySelector('a[href*="/in/"]');
+                                const nameEl = card.querySelector('.org-people-profile-card__profile-title, span[aria-hidden="true"], a[href*="/in/"]');
+                                return {
+                                    name: nameEl ? (nameEl.innerText || '').trim().split('\n')[0] : '',
+                                    href: a ? a.href.split('?')[0] : ''
+                                };
+                            }"""
+                        )
+                        cand_name = (card_info.get("name") or "").strip() or "Colleague"
+                        cand_href = card_info.get("href") or ""
+                    cand_key = cand_href or (cand_name.lower() if cand_name != "Colleague" else f"colleague::{role_cat}::{idx}")
+                    if cand_key in attempted_keys:
+                        continue
+                    target_btn = cand
+                    person_name = cand_name
+                    prof_url = cand_href
+                    btn_key = cand_key
+                    break
+                except Exception:
+                    continue
+
+            if target_btn is None:
+                break
+            attempted_keys.add(btn_key)
+
+            try:
+                target_btn.scroll_into_view_if_needed(timeout=3000)
+                target_btn.click(timeout=3000)
+                self._human_pause(page, 700, 1200)
+
+                if "/in/" in (page.url or ""):
+                    consecutive_failures += 1
+                    break
+
+                modal = page.locator("dialog:visible, div[role='dialog']:visible").first
+                try:
+                    modal.wait_for(state="visible", timeout=3000)
+                except Exception:
+                    consecutive_failures += 1
+                    continue
+
+                modal_text = (modal.inner_text(timeout=2000) or "").lower()
+                if "weekly invitation limit" in modal_text or "reached the weekly" in modal_text:
+                    self._log("LinkedIn weekly invitation limit reached — skipping further referrals.")
+                    self._dismiss_linkedin_modal(page)
+                    return sent_now, True
+                if "how do you know" in modal_text or modal.locator("input[type='email']").count() > 0:
+                    self._dismiss_linkedin_modal(page)
+                    consecutive_failures += 1
+                    continue
+
+                sent_this = False
+                note_btn = modal.locator("button:has-text('Add a note'), button[aria-label='Add a note']").first
+                if note_btn.count() > 0 and note_btn.is_visible() and note_btn.is_enabled():
+                    note_btn.click(timeout=3000)
+                    page.wait_for_timeout(400)
+                    msg = self.profile.referral_message_template.format(
+                        name=person_name.split()[0],
+                        company=company_name,
+                        job_title=job_title,
+                        experience=self.profile.experience_years,
+                        keywords=self.profile.keywords,
+                    )[:295]
+                    textarea = modal.locator("textarea, textarea[name='message'], #custom-message").first
+                    if textarea.count() > 0:
+                        textarea.fill(msg, timeout=3000)
+                    send_btn = modal.locator(
+                        "button:has-text('Send'):not(:has-text('without')), button[aria-label*='Send invitation']"
+                    ).first
+                    if send_btn.count() > 0 and send_btn.is_enabled():
+                        send_btn.click(timeout=3000)
+                        sent_this = True
+                else:
+                    send_no_note = modal.locator("button:has-text('Send without a note'), button[aria-label*='Send without a note'], button:text-is('Send')").first
+                    if send_no_note.count() > 0 and send_no_note.is_visible() and send_no_note.is_enabled():
+                        send_no_note.click(timeout=3000)
+                        sent_this = True
+                    else:
+                        self._dismiss_linkedin_modal(page)
+
+                if sent_this:
+                    self.tracker.record_referral(
+                        company=company_name,
+                        person_name=person_name,
+                        role_category=role_cat,
+                        job_title=job_title,
+                        profile_url=prof_url,
+                        status="sent",
+                        user_id=self.user_id,
+                    )
+                    sent_now += 1
+                    consecutive_failures = 0
+                    self._log(
+                        f"Sent referral request to {person_name} ({role_cat}) at {company_name}",
+                        event_type="job_tracked",
+                    )
+                else:
+                    consecutive_failures += 1
+                self._human_pause(page, 700, 1200)
+            except Exception:
+                consecutive_failures += 1
+                self._dismiss_linkedin_modal(page)
+                continue
+        return sent_now, False
+
+    def _resolve_company_people_base(self, page: Page, company_url: str, company_name: str) -> str:
+        """Return canonical `https://.../company/<slug>` URL so referrals stay strictly on that company's People tab."""
+        m = re.match(r"(https?://[^/]+/company/[^/?#]+)", (company_url or "").strip(), re.IGNORECASE)
+        if m:
+            return m.group(1).rstrip("/")
+        if not company_name or company_name == "Unknown Company":
+            return ""
+
+        comp_search = f"https://www.linkedin.com/search/results/companies/?keywords={quote_plus(company_name)}"
+        try:
+            page.goto(comp_search, wait_until="domcontentloaded", timeout=15000)
+            self._human_pause(page, 1200, 1800)
+            target_low = company_name.strip().lower()
+            candidates = page.evaluate(
+                r"""() => {
+                    const out = [];
+                    const seen = new Set();
+                    for (const a of document.querySelectorAll('a[href*="/company/"]')) {
+                        const raw = (a.href || '').split('?')[0].replace(/\/+$/, '');
+                        const m = raw.match(/https?:\/\/[^/]+\/company\/[^/?#]+/i);
+                        if (!m || seen.has(m[0].toLowerCase())) continue;
+                        seen.add(m[0].toLowerCase());
+                        out.push({ url: m[0], text: (a.innerText || '').trim().toLowerCase() });
+                    }
+                    return out.slice(0, 8);
+                }"""
+            )
+            if isinstance(candidates, list):
+                for c in candidates:
+                    txt = str(c.get("text") or "")
+                    if txt and (target_low in txt or txt in target_low):
+                        return str(c["url"]).rstrip("/")
+                if candidates and isinstance(candidates[0], dict) and candidates[0].get("url"):
+                    return str(candidates[0]["url"]).rstrip("/")
+        except Exception:
+            pass
+        return ""
+
+    def _send_linkedin_referrals(self, page: Page, company_url: str, company_name: str, job_title: str) -> int:
+        if not self.profile.enable_referrals or not company_name or company_name == "Unknown Company" or self.stop_event.is_set():
+            return 0
+        sent_count = 0
+        limit = max(1, int(self.profile.referrals_per_company))
+        deadline = time.monotonic() + 75.0
+        people_comp = self._resolve_company_people_base(page, company_url, company_name)
+        if not people_comp:
+            self._log(f"Skipped referrals for {company_name}: could not resolve LinkedIn Company People tab.")
+            return 0
+
+        role_queries = []
+        for tgt in self.profile.referral_targets:
+            if "HR" in tgt:
+                role_queries.append(("HR / Recruiter", "HR Recruiter Talent"))
+            elif "Founder" in tgt or "CEO" in tgt:
+                role_queries.append(("Founder / CEO", "Founder CEO"))
+            else:
+                first_kw = self.profile.keywords.split(",")[0].strip() or "Software Engineer"
+                role_queries.append(("Same Role Employee", first_kw))
+
+        attempted_keys: set[str] = set()
+
+        for role_cat, q in role_queries:
+            if sent_count >= limit or self.stop_event.is_set() or time.monotonic() > deadline:
+                break
+            people_url = f"{people_comp}/people/?keywords={quote_plus(q)}"
+            self._log(f"Searching {company_name} People tab for {role_cat} ({q})...")
+            try:
+                page.goto(people_url, wait_until="domcontentloaded", timeout=15000)
+                self._human_pause(page, 1400, 2200)
+            except Exception:
+                continue
+
+            sent_now, weekly_hit = self._invite_from_current_page(
+                page, role_cat, company_name, job_title, limit - sent_count, attempted_keys, deadline
+            )
+            sent_count += sent_now
+            if weekly_hit:
+                return sent_count
+
+        # Fallback: stay strictly on that company's People tab (without keyword filter) so only its employees are invited
+        if sent_count < limit and not self.stop_event.is_set() and time.monotonic() <= deadline:
+            self._log(
+                f"Sent {sent_count}/{limit} targeted referrals — opening {company_name} People tab for general employees..."
+            )
+            try:
+                page.goto(f"{people_comp}/people/", wait_until="domcontentloaded", timeout=15000)
+                self._human_pause(page, 1400, 2200)
+                try:
+                    page.evaluate("window.scrollBy(0, 600)")
+                    page.wait_for_timeout(800)
+                except Exception:
+                    pass
+                sent_now, _weekly_hit = self._invite_from_current_page(
+                    page, "Company Employee", company_name, job_title, limit - sent_count, attempted_keys, deadline
+                )
+                sent_count += sent_now
+            except Exception:
+                pass
+
+        return sent_count
+
+    def _hunt_linkedin(self, page: Page, applied_so_far: int) -> int:
+        if not self._ensure_linkedin_login(page):
+            return applied_so_far
+
+        kw_encoded = quote_plus(self.profile.keywords)
+        loc_encoded = quote_plus(self.profile.locations or "India")
+        tpr_seconds = max(3600, int(self.profile.posted_within_hours) * 3600)
+        search_url = (
+            f"https://www.linkedin.com/jobs/search/?keywords={kw_encoded}"
+            f"&location={loc_encoded}&f_AL=true&f_TPR=r{tpr_seconds}&sortBy=DD"
+        )
+        self._log(f"Opening LinkedIn Easy Apply search (posted within {self.profile.posted_within_hours}h)...")
+        page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
+        # Wait for job cards in either new SDUI (componentkey) or classic LinkedIn search
+        try:
+            page.wait_for_selector(
+                "div[role='button'][componentkey^='job-card-component-ref-'], a[href*='/jobs/view/'], div[data-job-id], li[data-occludable-job-id]",
+                timeout=15000,
+            )
+        except Exception:
+            pass
+        self._human_pause(page, 2200, 3200)
+        self._snap(page, "Loaded LinkedIn Jobs search")
+
+        job_items = page.evaluate(
+            r"""() => {
+                const items = [];
+                const seenIds = new Set();
+                // 1) New LinkedIn AI search cards: div[role="button"][componentkey^="job-card-component-ref-"]
+                for (const el of document.querySelectorAll('div[role="button"][componentkey^="job-card-component-ref-"]')) {
+                    const ck = el.getAttribute('componentkey') || '';
+                    const jobId = ck.replace('job-card-component-ref-', '').trim();
+                    if (!jobId || seenIds.has(jobId)) continue;
+                    seenIds.add(jobId);
+                    const rawLines = (el.innerText || '').trim().split('\n').map(s => s.trim()).filter(Boolean);
+                    const lines = [];
+                    for (const ln of rawLines) {
+                        if (ln === 'Verified' || ln === 'Promoted') continue;
+                        if (lines.length === 0 || ln !== lines[0]) lines.push(ln);
+                    }
+                    items.push({
+                        jobId,
+                        componentKey: ck,
+                        title: lines[0] || 'Job',
+                        company: lines[1] || '',
+                        href: `https://www.linkedin.com/jobs/view/${jobId}/`
+                    });
+                }
+                if (items.length > 0) return items.slice(0, 25);
+
+                // 2) Classic LinkedIn search fallback
+                for (const a of document.querySelectorAll('a[href*="/jobs/view/"]')) {
+                    const m = a.href.match(/\/jobs\/view\/(\d+)/);
+                    const jobId = m ? m[1] : a.href.split('?')[0];
+                    if (seenIds.has(jobId)) continue;
+                    const title = (a.innerText || '').trim().split('\n')[0];
+                    if (!title || title.length < 3) continue;
+                    seenIds.add(jobId);
+                    items.push({ jobId, componentKey: '', title, company: '', href: `https://www.linkedin.com/jobs/view/${jobId}/` });
+                }
+                return items.slice(0, 25);
+            }"""
+        )
+        self._log(f"Found {len(job_items)} LinkedIn Easy Apply job cards to inspect.")
+
+        seen_job_ids: set[str] = set()
+        seen_company_titles: set[tuple[str, str]] = set()
+        for item in job_items:
+            if applied_so_far >= self.profile.max_jobs_per_cycle or self.stop_event.is_set():
+                break
+            try:
+                job_id = str(item.get("jobId") or "").strip()
+                if job_id and job_id in seen_job_ids:
+                    continue
+                if job_id:
+                    seen_job_ids.add(job_id)
+
+                job_title = item["title"]
+                job_url = item["href"]
+                company = item.get("company") or "Unknown Company"
+                if company.strip().lower() == job_title.strip().lower():
+                    company = "Unknown Company"
+
+                if self.tracker.has_applied(company=company, job_title=job_title, job_url=job_url, user_id=self.user_id):
+                    self._log(f"Skipped already applied: {job_title} at {company}")
+                    continue
+
+                switched = False
+                if item.get("componentKey"):
+                    card_loc = page.locator(f"div[role='button'][componentkey='{item['componentKey']}']").first
+                    if card_loc.count() > 0:
+                        try:
+                            card_loc.scroll_into_view_if_needed(timeout=3000)
+                            card_loc.click(timeout=4000)
+                            # Verify right pane / URL actually switched to this job_id (prevents repeating a stale pane)
+                            for _w in range(8):
+                                if self.stop_event.is_set():
+                                    break
+                                if job_id and job_id in (page.url or ""):
+                                    switched = True
+                                    break
+                                pane_txt = page.evaluate(
+                                    r"""() => {
+                                        for (const h of document.querySelectorAll('h1, h2, a[href*="/jobs/view/"]')) {
+                                            const r = h.getBoundingClientRect();
+                                            if (r.left > 460 && r.top > 110 && h.innerText.trim()) {
+                                                return h.innerText.trim().split('\n')[0];
+                                            }
+                                        }
+                                        return '';
+                                    }"""
+                                )
+                                if pane_txt and (
+                                    job_title[:18].lower() in pane_txt.lower()
+                                    or pane_txt[:18].lower() in job_title.lower()
+                                ):
+                                    switched = True
+                                    break
+                                page.wait_for_timeout(400)
+                        except Exception:
+                            switched = False
+
+                if not switched:
+                    page.goto(job_url, wait_until="domcontentloaded", timeout=20000)
+
+                self._human_pause(page, 1400, 2200)
+
+                # Extract refined title, company, company URL, and JD text in one DOM read
+                is_view_page = "/jobs/view/" in (page.url or "")
+                detail = page.evaluate(
+                    r"""(isView) => {
+                        let title = '';
+                        let company = '';
+                        let compHref = '';
+                        const minLeft = isView ? 0 : 460;
+                        for (const h of document.querySelectorAll('h1, h2, a[href*="/jobs/view/"]')) {
+                            const r = h.getBoundingClientRect();
+                            if (r.left >= minLeft && r.top > 100 && h.innerText.trim()) {
+                                title = h.innerText.trim().split('\n')[0];
+                                break;
+                            }
+                        }
+                        for (const a of document.querySelectorAll('a[href*="/company/"]')) {
+                            const r = a.getBoundingClientRect();
+                            if (r.left >= minLeft && r.top > 90 && a.innerText.trim()) {
+                                company = a.innerText.trim().split('\n')[0];
+                                compHref = a.href;
+                                break;
+                            }
+                        }
+                        let jdText = '';
+                        for (const el of document.querySelectorAll('#job-details, div.jobs-description__content, div[class*="jobs-description"], [data-testid*="job-details"]')) {
+                            const r = el.getBoundingClientRect();
+                            if (r.left >= minLeft && (el.innerText || '').trim().length > 80) {
+                                jdText = (el.innerText || '').trim().slice(0, 8000);
+                                break;
+                            }
+                        }
+                        if (!jdText) {
+                            let best = '';
+                            for (const el of document.querySelectorAll('div, section, article')) {
+                                const r = el.getBoundingClientRect();
+                                if (r.left < minLeft || r.top < 80 || r.width < 320 || r.width > 980) continue;
+                                const txt = (el.innerText || '').trim();
+                                if (txt.length < 180 || txt.length > 14000) continue;
+                                const low = txt.toLowerCase();
+                                if (low.includes('about the job') || low.includes('responsibilities') || low.includes('requirements') || low.includes('qualifications')) {
+                                    if (!best || txt.length < best.length) best = txt;
+                                } else if (!best && txt.length > 300) {
+                                    best = txt;
+                                }
+                            }
+                            jdText = best.slice(0, 8000);
+                        }
+                        return { title, company, compHref, pageTitle: document.title || '', jdText };
+                    }""",
+                    is_view_page,
+                )
+                if detail.get("title"):
+                    # Only refine title if it matches the selected card (or we opened /jobs/view/ directly)
+                    if is_view_page or not job_title or job_title[:15].lower() in detail["title"].lower() or detail["title"][:15].lower() in job_title.lower():
+                        job_title = detail["title"]
+                if detail.get("company") and detail["company"].strip().lower() != job_title.strip().lower():
+                    company = detail["company"]
+                elif (company == "Unknown Company" or company.strip().lower() == job_title.strip().lower()) and "|" in (detail.get("pageTitle") or ""):
+                    # LinkedIn titles look like: "Job Title | Company Name | LinkedIn"
+                    parts = [p.strip() for p in detail["pageTitle"].split("|") if p.strip()]
+                    if len(parts) >= 2 and parts[1].lower() != "linkedin":
+                        company = parts[1]
+                comp_href = detail.get("compHref") or ""
+                jd_text = detail.get("jdText") or ""
+                hr_emails = extract_hr_emails(jd_text)
+                hr_email = ", ".join(hr_emails[:2])
+                if hr_email:
+                    self.tracker.record_hr_contact(
+                        company=company,
+                        hr_email=hr_email,
+                        job_title=job_title,
+                        job_url=job_url,
+                        platform="linkedin",
+                        user_id=self.user_id,
+                    )
+                    self._log(f"Extracted HR email for {company}: {hr_email}", event_type="job_tracked")
+
+                if self.tracker.has_applied(company=company, job_title=job_title, job_url=job_url, user_id=self.user_id):
+                    self._log(f"Skipped already applied: {job_title} at {company}")
+                    continue
+
+                ct_key = (company.strip().lower(), job_title.strip().lower())
+                if ct_key in seen_company_titles and company != "Unknown Company":
+                    self._log(f"Skipped duplicate card in cycle: {job_title} at {company}")
+                    continue
+                seen_company_titles.add(ct_key)
+
+                match_res = score_job_with_ai(self.llm, job_title, company, jd_text, self.profile)
+                match_score = int(match_res.get("score") or 0)
+                match_reason = str(match_res.get("reason") or "")
+                if not match_res.get("ok"):
+                    self._log(f"Skipped job ({match_reason}): {job_title} at {company}")
+                    if "/jobs/view/" in (page.url or ""):
+                        page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                        self._human_pause(page, 1000, 1500)
+                    continue
+                self._log(f"JD Match ({match_reason}): {job_title} at {company}")
+
+                # Wait up to 6s for the Easy Apply button to hydrate in the detail pane
+                easy_sel = "button[aria-label*='Easy Apply']:visible, button.jobs-apply-button:has-text('Easy Apply'):visible"
+                try:
+                    page.wait_for_selector(easy_sel, state="visible", timeout=6000)
+                except Exception:
+                    pass
+                easy_btn = page.locator(easy_sel).first
+                if easy_btn.count() == 0:
+                    self._log(f"Skipped (no Easy Apply button): {job_title} at {company}")
+                    if "/jobs/view/" in (page.url or ""):
+                        page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                        self._human_pause(page, 1200, 1800)
+                    continue
+
+                self._log(f"Applying via Easy Apply: {job_title} at {company}")
+                easy_btn.scroll_into_view_if_needed(timeout=4000)
+                easy_btn.click(timeout=5000)
+                self._human_pause(page, 1600, 2400)
+
+                # Wait up to 8s for buttons inside Easy Apply modal (<dialog open>, .jobs-easy-apply-modal, or dialog with form)
+                modal_wait_sel = (
+                    "dialog[open] button:has-text('Next'), "
+                    "dialog[open] button:has-text('Review'), "
+                    "dialog[open] button:has-text('Submit application'), "
+                    "dialog[open] button:has-text('Continue applying'), "
+                    "div.jobs-easy-apply-modal button:has-text('Next'), "
+                    "div.jobs-easy-apply-modal button:has-text('Review'), "
+                    "div.jobs-easy-apply-modal button:has-text('Submit application'), "
+                    "div[role='dialog'] button:has-text('Next'), "
+                    "div[role='dialog'] button:has-text('Submit application')"
+                )
+                modal_sel = (
+                    "dialog[open]:has(form, button:has-text('Next'), button:has-text('Review'), button:has-text('Submit'), button:has-text('Continue applying')), "
+                    "div.jobs-easy-apply-modal, "
+                    "div[role='dialog']:has(form, button:has-text('Next'), button:has-text('Review'), button:has-text('Submit application'))"
+                )
+                try:
+                    page.wait_for_selector(modal_wait_sel, state="visible", timeout=8000)
+                except Exception:
+                    rec = self._ask_ai_recovery_action(
+                        page,
+                        "LinkedIn Easy Apply button clicked",
+                        job_title,
+                        company,
+                        "Easy Apply modal/dialog did not appear cleanly within 8s",
+                    )
+                    modal_opened = False
+                    if rec.get("executed", 0) > 0:
+                        try:
+                            page.wait_for_selector(modal_wait_sel, state="visible", timeout=5000)
+                            modal_opened = True
+                        except Exception:
+                            modal_opened = False
+                    if not modal_opened:
+                        self._log(f"Easy Apply modal did not open for {job_title} at {company}")
+                        self._dismiss_linkedin_modal(page)
+                        if "/jobs/view/" in (page.url or ""):
+                            page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                            self._human_pause(page, 1200, 1800)
+                        continue
+
+                submitted = False
+                last_sig = ""
+                stagnant_steps = 0
+                ai_recoveries_used = 0
+                modal_exit_reason = "Reached 14-step limit without Submit button"
+                for _modal_step in range(14):
+                    if self.stop_event.is_set():
+                        modal_exit_reason = "Stopped by user"
+                        break
+                    modal = page.locator(modal_sel).first
+                    if modal.count() == 0:
+                        modal_exit_reason = "Easy Apply modal closed unexpectedly"
+                        break
+
+                    # Handle LinkedIn safety reminder popup if shown before form
+                    cont_btn = modal.locator("button:has-text('Continue applying')").first
+                    if cont_btn.count() > 0 and cont_btn.is_visible():
+                        self._log(f"Easy Apply step {_modal_step + 1}: clicking 'Continue applying'")
+                        cont_btn.click(timeout=4000)
+                        self._human_pause(page, 900, 1400)
+                        continue
+
+                    fields = page.evaluate(_EXTRACT_MODAL_FIELDS_JS, "dialog[open], div.jobs-easy-apply-modal, div[role='dialog']")
+                    answers = self._resolve_field_answers(fields)
+                    self._fill_modal_fields(page, modal_sel, fields, answers)
+                    self._human_pause(page, 500, 900)
+
+                    sig = json.dumps([(f["id"], f["label"], f.get("value", "")) for f in fields], sort_keys=True)
+                    if sig == last_sig:
+                        stagnant_steps += 1
+                        if stagnant_steps >= 1 and ai_recoveries_used < 2:
+                            ai_recoveries_used += 1
+                            rec = self._ask_ai_recovery_action(
+                                page,
+                                f"LinkedIn Easy Apply step {_modal_step + 1}",
+                                job_title,
+                                company,
+                                "Form did not advance to the next step after filling fields and clicking Next/Review",
+                                fields=fields,
+                            )
+                            if rec.get("status") == "done_submitted":
+                                submitted = True
+                                break
+                            if rec.get("status") == "give_up":
+                                modal_exit_reason = f"AI gave up on step {_modal_step + 1}: {rec.get('analysis') or 'Blocked'}"
+                                break
+                            if rec.get("executed", 0) > 0:
+                                stagnant_steps = 0
+                                continue
+                        if stagnant_steps >= 3:
+                            err_txt = ""
+                            try:
+                                err_el = modal.locator("p.artdeco-inline-feedback__message, span[role='alert'], div[class*='error']").first
+                                if err_el.count() > 0:
+                                    err_txt = (err_el.inner_text(timeout=1000) or "").strip()
+                            except Exception:
+                                pass
+                            unfilled_lbls = [f.get("label", "?")[:40] for f in fields if not f.get("value")][:3]
+                            modal_exit_reason = f"Stuck on step {_modal_step + 1}" + (f" ({err_txt})" if err_txt else (f" (unfilled: {', '.join(unfilled_lbls)})" if unfilled_lbls else ""))
+                            break
+                    else:
+                        last_sig = sig
+                        stagnant_steps = 0
+
+                    submit_btn = modal.locator(
+                        "button:has-text('Submit application'):visible, button[aria-label*='Submit']:visible, button:text-is('Submit'):visible"
+                    ).first
+                    if submit_btn.count() > 0 and submit_btn.is_enabled():
+                        self._log(f"Easy Apply step {_modal_step + 1}: clicking Submit application ({len(fields)} field(s))")
+                        submit_btn.scroll_into_view_if_needed(timeout=3000)
+                        submit_btn.click(timeout=4000)
+                        self._human_pause(page, 2200, 3200)
+                        submitted = True
+                        break
+
+                    review_btn = modal.locator("button:has-text('Review'):visible").first
+                    if review_btn.count() > 0 and review_btn.is_enabled():
+                        self._log(f"Easy Apply step {_modal_step + 1}: clicking Review ({len(fields)} field(s))")
+                        review_btn.scroll_into_view_if_needed(timeout=3000)
+                        review_btn.click(timeout=4000)
+                        self._human_pause(page, 1100, 1700)
+                        continue
+
+                    next_btn = modal.locator("button:has-text('Next'):visible, button[aria-label*='Continue to next']:visible").first
+                    if next_btn.count() > 0 and next_btn.is_enabled():
+                        self._log(f"Easy Apply step {_modal_step + 1}: clicking Next ({len(fields)} field(s))")
+                        next_btn.scroll_into_view_if_needed(timeout=3000)
+                        next_btn.click(timeout=4000)
+                        self._human_pause(page, 1100, 1700)
+                        continue
+
+                    if ai_recoveries_used < 2:
+                        ai_recoveries_used += 1
+                        rec = self._ask_ai_recovery_action(
+                            page,
+                            f"LinkedIn Easy Apply step {_modal_step + 1}",
+                            job_title,
+                            company,
+                            "No enabled Next, Review, or Submit button visible",
+                            fields=fields,
+                        )
+                        if rec.get("status") == "done_submitted":
+                            submitted = True
+                            break
+                        if rec.get("executed", 0) > 0:
+                            continue
+                    modal_exit_reason = f"No enabled Next/Review/Submit button on step {_modal_step + 1} ({len(fields)} field(s))"
+                    break
+
+                if submitted:
+                    self.tracker.record_application(
+                        platform="linkedin",
+                        company=company,
+                        job_title=job_title,
+                        job_url=job_url,
+                        status="applied",
+                        notes=match_reason[:220],
+                        hr_email=hr_email,
+                        match_score=match_score,
+                        user_id=self.user_id,
+                    )
+                    applied_so_far += 1
+                    self._log(f"SUCCESS: Applied to {job_title} at {company}!", event_type="job_tracked")
+                    self._snap(page, f"Applied: {company}")
+
+                    try:
+                        done_btn = page.locator("dialog button[aria-label='Dismiss'], dialog button:has-text('Done'), div[role='dialog'] button[aria-label='Dismiss']").first
+                        if done_btn.count() > 0 and done_btn.is_visible():
+                            done_btn.click(timeout=3000)
+                            page.wait_for_timeout(500)
+                    except Exception:
+                        pass
+
+                    if self.profile.enable_referrals:
+                        ref_page = page.context.new_page()
+                        try:
+                            self._send_linkedin_referrals(ref_page, comp_href, company, job_title)
+                        finally:
+                            try:
+                                ref_page.close()
+                            except Exception:
+                                pass
+
+                    # If clicking Easy Apply navigated to /jobs/view/..., return to the search results page for the next card
+                    if "/jobs/view/" in (page.url or ""):
+                        page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                        self._human_pause(page, 1400, 2200)
+                else:
+                    self._log(f"Easy Apply not submitted for {job_title} at {company}: {modal_exit_reason}")
+                    self._snap(page, f"Easy Apply Incomplete: {company}")
+                    self._dismiss_linkedin_modal(page)
+                    if "/jobs/view/" in (page.url or ""):
+                        page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                        self._human_pause(page, 1200, 2000)
+            except Exception as exc:
+                self._log(f"LinkedIn card error: {exc}")
+                self._dismiss_linkedin_modal(page)
+                continue
+        return applied_so_far
+
+    def _fill_naukri_chat_input(self, job_page: Page, answer: str) -> None:
+        """Fill the visible Naukri chatbot text/contenteditable box (never the hidden file uploader)."""
+        sel = (
+            "div[class*='chatbot'] [contenteditable='true']:visible, "
+            "div[class*='chatbot'] input[type='text']:visible, "
+            "div[class*='chatbot'] input[type='number']:visible, "
+            "div[class*='chatbot'] input:not([type='hidden']):not([type='file']):not([type='radio']):not([type='checkbox']):visible, "
+            "div[class*='chatbot'] textarea:visible"
+        )
+        inp = job_page.locator(sel).first
+        if inp.count() > 0:
+            inp.click()
+            try:
+                inp.fill(answer)
+            except Exception:
+                job_page.keyboard.type(answer)
+            send = job_page.locator(
+                "div[class*='chatbot'] div[class*='sendMsg']:visible, "
+                "div[class*='chatbot'] button:has-text('Save'):visible, "
+                "div[class*='chatbot'] button:has-text('Send'):visible, "
+                "div[class*='chatbot'] button:has-text('Submit'):visible"
+            ).first
+            if send.count() > 0:
+                try:
+                    send.click(timeout=4000)
+                except Exception:
+                    # Clicking Save/Send often triggers immediate navigation to /myapply/saveApply
+                    pass
+            else:
+                inp.press("Enter")
+
+    def _handle_naukri_chatbot(self, job_page: Page, job_title: str, company: str) -> bool:
+        """Handle Naukri's interactive chatbot/questionnaire drawer after clicking Apply."""
+        for _turn in range(10):
+            if self.stop_event.is_set():
+                return False
+            job_page.wait_for_timeout(1200)
+            if "/myapply/saveapply" in (job_page.url or "").lower():
+                return True
+            body_lower = (job_page.inner_text("body") or "").lower()
+            if "successfully applied" in body_lower or "you have successfully applied" in body_lower:
+                return True
+
+            chat = job_page.evaluate(_EXTRACT_NAUKRI_CHAT_JS)
+            if not chat:
+                break
+
+            naukri_rules = (
+                """- AUTO-FILL MODE IS ENABLED: Answer EVERY chatbot question directly from Profile & Resume without asking the user (NEVER return "ask_user").
+  * If a skill/tool is in Skills/Resume, answer with candidate's experience or "Yes"; if not in resume, answer "0" or "No".
+  * Expected CTC: use Expected CTC; Notice period: use Notice Period; Location/Phone/Email/Education: read from Resume."""
+                if self.profile.auto_fill_all
+                else '- If the answer is NOT known from profile/resume, return {"action": "ask_user", "question": "<question to ask user>"}'
+            )
+            prompt = f"""You are answering a Naukri job application chatbot drawer for {job_title} at {company}.
+CANDIDATE PROFILE:
+- Experience: {self.profile.experience_years} years
+- Skills: {self.profile.keywords}
+- Expected CTC: {self.profile.expected_ctc}
+- Current CTC: {self.profile.current_ctc or '0'}
+- Notice Period: {self.profile.notice_period_days} days
+- Location: {self.profile.locations}
+- Extra Facts: {self.profile.extra_facts or 'None'}
+
+RESUME CONTENT:
+\"\"\"
+{(self.profile.resume_text or '')[:5000]}
+\"\"\"
+
+CHATBOT STATE:
+{json.dumps(chat, ensure_ascii=False, indent=2)}
+
+Return ONLY JSON:
+- If a chip/option button answers the question, return {{"action": "click_chip", "text": "<exact chip text>"}}
+- If a text input needs an answer, return {{"action": "fill", "text": "<answer>"}}
+{naukri_rules}
+- If already done/submitted, return {{"action": "done"}}"""
+
+            resp = self.llm.generate("Return strictly valid JSON only.", [ChatTurn(role="user", text=prompt)], [])
+            m = re.search(r"\{.*\}", (resp.text or "").strip(), re.DOTALL)
+            if not m:
+                break
+            try:
+                dec = json.loads(m.group(0))
+            except json.JSONDecodeError:
+                break
+
+            action = dec.get("action")
+            if action == "done":
+                return True
+            if action == "ask_user":
+                ans = self._ask_user(str(dec.get("question") or f"Question from Naukri ({company}): {chat.get('text', '')[-200:]}"))
+                if not ans or ans.startswith("[User stopped"):
+                    return False
+                self._fill_naukri_chat_input(job_page, ans)
+            elif action == "click_chip":
+                txt = str(dec.get("text") or "")
+                chip = job_page.locator("div[class*='chatbot'] button:visible, div[class*='chatbot'] label:visible, div[class*='chatbot'] span:visible").filter(has_text=txt).first
+                if chip.count() > 0:
+                    try:
+                        chip.click(timeout=4000)
+                    except Exception:
+                        pass
+                save = job_page.locator("div[class*='chatbot'] div[class*='sendMsg']:visible, div[class*='chatbot'] button:has-text('Save'):visible, div[class*='chatbot'] button:has-text('Submit'):visible").first
+                if save.count() > 0:
+                    try:
+                        save.click(timeout=4000)
+                    except Exception:
+                        # Clicking Save/Submit often triggers immediate navigation to /myapply/saveApply
+                        pass
+            elif action == "fill":
+                ans = str(dec.get("text") or "")
+                self._fill_naukri_chat_input(job_page, ans)
+            else:
+                rec = self._ask_ai_recovery_action(
+                    job_page,
+                    f"Naukri chatbot turn {_turn + 1}",
+                    job_title,
+                    company,
+                    f"Chatbot did not advance with action={action}",
+                )
+                if rec.get("status") == "done_submitted":
+                    return True
+                if rec.get("executed", 0) > 0:
+                    continue
+                break
+        rec_end = self._ask_ai_recovery_action(
+            job_page,
+            "Naukri chatbot unfinished",
+            job_title,
+            company,
+            "Chatbot loop ended without detecting submission confirmation",
+        )
+        if rec_end.get("status") == "done_submitted":
+            return True
+        if rec_end.get("executed", 0) > 0:
+            job_page.wait_for_timeout(1500)
+            body_lower = (job_page.inner_text("body") or "").lower()
+            if "/myapply/saveapply" in (job_page.url or "").lower() or "successfully applied" in body_lower:
+                return True
+        return False
+
+    def _apply_naukri_experience_slider(self, page: Page, exp_years: int) -> None:
+        """Ensure Naukri's left Experience slider is filtered to 0..exp_years if URL param alone didn't set it."""
+        try:
+            handle = page.locator("div.slider-Container div.handle, div.slider-Container [role='slider']").first
+            if handle.count() > 0:
+                cur_txt = (handle.inner_text(timeout=1500) or "").strip()
+                if cur_txt == str(exp_years):
+                    return
+            rail = page.locator("div.slider-Container div.rc-slider").first
+            if rail.count() > 0:
+                box = rail.bounding_box()
+                if box and box["width"] > 0:
+                    ratio = max(0.0, min(1.0, float(exp_years) / 30.0))
+                    page.mouse.click(box["x"] + box["width"] * ratio, box["y"] + box["height"] / 2.0)
+                    self._human_pause(page, 1400, 2200)
+                    self._log(f"Applied Naukri left Experience slider filter: 0-{exp_years} yrs")
+        except Exception:
+            pass
+
+    def _hunt_naukri(self, page: Page, applied_so_far: int) -> int:
+        if applied_so_far >= self.profile.max_jobs_per_cycle or self.stop_event.is_set():
+            return applied_so_far
+        raw_slug = "-".join(
+            re.sub(r"\s+", "-", w.strip().lower().replace("#", "sharp").replace(".", ""))
+            for w in self.profile.keywords.split(",")
+            if w.strip()
+        )
+        slug = re.sub(r"-{2,}", "-", raw_slug).strip("-")[:60] or "software-developer"
+        parsed_exp = _parse_user_experience(self.profile.experience_years)
+        exp_int = max(0, min(30, int(round(parsed_exp)))) if parsed_exp is not None else None
+        exp_qs = f"experience={exp_int}&" if exp_int is not None else ""
+        url = f"https://www.naukri.com/{slug}-jobs?{exp_qs}jobAge=1"
+        exp_desc = f"0-{exp_int} yrs, " if exp_int is not None else ""
+        self._log(f"Opening Naukri search ({exp_desc}posted within 1 day): {url}")
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        self._human_pause(page, 2200, 3200)
+
+        login_btn = page.locator("a#login_Layer, a:has-text('Login'), button:has-text('Login')").first
+        if login_btn.count() > 0 and login_btn.is_visible():
+            self._ask_user(
+                "Please log in to Naukri in the opened Chrome window (if not already logged in), then reply 'done' to continue."
+            )
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            self._human_pause(page, 2000, 3000)
+
+        if exp_int is not None:
+            self._apply_naukri_experience_slider(page, exp_int)
+        self._snap(page, "Loaded Naukri Jobs search")
+
+        # Extract title, company, and href right from the search result cards
+        listings = page.evaluate(
+            r"""() => {
+                const out = [];
+                document.querySelectorAll('a.title').forEach(a => {
+                    const card = a.closest('div.srp-jobtuple-wrapper, article, div.cust-job-tuple, div[data-job-id]');
+                    const comp = card ? card.querySelector('a.comp-name, span.comp-name, a[class*="comp-name"]') : null;
+                    const href = a.href || '';
+                    if (href) out.push({
+                        title: (a.innerText || '').trim(),
+                        company: comp ? (comp.innerText || '').trim() : 'Unknown Company',
+                        href
+                    });
+                });
+                return out.slice(0, 20);
+            }"""
+        )
+        self._log(f"Found {len(listings)} Naukri job listings.")
+
+        for item in listings:
+            if applied_so_far >= self.profile.max_jobs_per_cycle or self.stop_event.is_set():
+                break
+            job_title = item["title"]
+            company = item["company"] or "Unknown Company"
+            href = item["href"]
+            if self.tracker.has_applied(company=company, job_title=job_title, job_url=href, user_id=self.user_id):
+                continue
+
+            job_page = page.context.new_page()
+            try:
+                job_page.goto(href, wait_until="domcontentloaded", timeout=25000)
+                self._human_pause(job_page, 1600, 2500)
+
+                if company == "Unknown Company":
+                    comp_el = job_page.locator("div[class*='jd-header-comp-name'] a, a[class*='comp-name']").first
+                    if comp_el.count() > 0:
+                        company = comp_el.inner_text().strip()
+
+                naukri_jd = job_page.evaluate(
+                    r"""() => {
+                        const expEl = document.querySelector('div[class*="jhc__exp"], div[class*="exp"] span, span[class*="exp"]');
+                        const jdEl = document.querySelector('section[class*="job-desc"], div[class*="dang-inner-html"], div[class*="job-desc"], main');
+                        return {
+                            exp: expEl ? (expEl.innerText || '').trim() : '',
+                            jdText: (jdEl ? jdEl.innerText : (document.body ? document.body.innerText : '')).trim().slice(0, 8000)
+                        };
+                    }"""
+                )
+                listed_exp = (naukri_jd.get("exp") or "") if isinstance(naukri_jd, dict) else ""
+                jd_text = (naukri_jd.get("jdText") or "") if isinstance(naukri_jd, dict) else ""
+                hr_emails = extract_hr_emails(jd_text)
+                hr_email = ", ".join(hr_emails[:2])
+                if hr_email:
+                    self.tracker.record_hr_contact(
+                        company=company,
+                        hr_email=hr_email,
+                        job_title=job_title,
+                        job_url=href,
+                        platform="naukri",
+                        user_id=self.user_id,
+                    )
+                    self._log(f"Extracted HR email for {company}: {hr_email}", event_type="job_tracked")
+
+                match_res = score_job_with_ai(
+                    self.llm, job_title, company, jd_text, self.profile, listed_exp=listed_exp
+                )
+                match_score = int(match_res.get("score") or 0)
+                match_reason = str(match_res.get("reason") or "")
+                if not match_res.get("ok"):
+                    self._log(f"Skipped Naukri job ({match_reason}): {job_title} at {company}")
+                    continue
+                self._log(f"Naukri JD Match ({match_reason}): {job_title} at {company}")
+
+                # Only check primary JD header Apply vs Company-Site button (NOT similar jobs sidebar)
+                ext_btn = job_page.locator("button#company-site-button, div[class*='jd-header'] button:has-text('Apply on company site')").first
+                apply_btn = job_page.locator("button#apply-button, div[class*='jd-header'] button:has-text('Apply'), button[class*='apply-button']").first
+
+                if apply_btn.count() == 0 or not apply_btn.is_visible():
+                    if ext_btn.count() > 0 and ext_btn.is_visible():
+                        self._log(f"Skipped Naukri external site job: {job_title} at {company}")
+                    continue
+
+                if "already applied" in (apply_btn.inner_text() or "").lower():
+                    continue
+
+                self._log(f"Clicking Naukri Apply: {job_title} at {company}")
+                apply_btn.click(timeout=5000)
+                self._human_pause(job_page, 1800, 2600)
+
+                # If clicking Apply opened an external company URL, skip cleanly
+                if "naukri.com" not in job_page.url.lower():
+                    self._log(f"Skipped Naukri external redirect: {job_title} at {company}")
+                    continue
+
+                applied_ok = False
+                if job_page.locator("div[class*='chatbot'], div.chatbot_Drawer, div[class*='apply-questions']").count() > 0:
+                    applied_ok = self._handle_naukri_chatbot(job_page, job_title, company)
+                else:
+                    body_txt = (job_page.inner_text("body") or "").lower()
+                    btn_txt = (apply_btn.inner_text() or "").lower() if apply_btn.count() > 0 else ""
+                    applied_ok = "successfully applied" in body_txt or "applied" in btn_txt
+
+                if not applied_ok and "naukri.com" in (job_page.url or "").lower() and not self.stop_event.is_set():
+                    rec = self._ask_ai_recovery_action(
+                        job_page,
+                        "Naukri Post-Apply",
+                        job_title,
+                        company,
+                        "Clicked Apply on Naukri, but neither chatbot completion nor 'successfully applied' banner was detected",
+                    )
+                    if rec.get("status") == "done_submitted":
+                        applied_ok = True
+                    elif rec.get("executed", 0) > 0:
+                        job_page.wait_for_timeout(1500)
+                        body_txt = (job_page.inner_text("body") or "").lower()
+                        applied_ok = "/myapply/saveapply" in (job_page.url or "").lower() or "successfully applied" in body_txt
+
+                if applied_ok:
+                    self.tracker.record_application(
+                        platform="naukri",
+                        company=company,
+                        job_title=job_title,
+                        job_url=href,
+                        status="applied",
+                        notes=match_reason[:220],
+                        hr_email=hr_email,
+                        match_score=match_score,
+                        user_id=self.user_id,
+                    )
+                    applied_so_far += 1
+                    self._log(f"SUCCESS: Applied on Naukri to {job_title} at {company}!", event_type="job_tracked")
+                    self._snap(job_page, f"Naukri Applied: {company}")
+                    job_page.close()
+                    if self.profile.enable_referrals:
+                        ref_page = page.context.new_page()
+                        try:
+                            if self._ensure_linkedin_login(ref_page):
+                                self._send_linkedin_referrals(ref_page, "", company, job_title)
+                        finally:
+                            ref_page.close()
+                    continue
+            except Exception as exc:
+                self._log(f"Naukri job error ({job_title}): {exc}")
+            finally:
+                try:
+                    job_page.close()
+                except Exception:
+                    pass
+        return applied_so_far
+
+    def run_cycle(self) -> dict[str, Any]:
+        applied = 0
+        with sync_playwright() as pw:
+            context = launch_persistent_browser(pw, self.profile_dir)
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                platforms = [p.lower() for p in self.profile.platforms]
+                if "linkedin" in platforms and not self.stop_event.is_set():
+                    applied = self._hunt_linkedin(page, applied)
+                if "naukri" in platforms and not self.stop_event.is_set():
+                    applied = self._hunt_naukri(page, applied)
+            finally:
+                context.close()
+
+        status = "stopped" if self.stop_event.is_set() else "success"
+        summary = f"Applied to {applied} job(s) in this cycle."
+        self.recorder.finish(status=status, summary=summary, steps_taken=self.step)
+        self._log(summary, event_type="run_finished", status=status, summary=summary, run_dir=str(self.recorder.run_dir))
+        return {"status": status, "summary": summary, "applied": applied}

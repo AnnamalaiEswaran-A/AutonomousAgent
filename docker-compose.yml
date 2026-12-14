@@ -1,0 +1,15 @@
+services:
+  desktop-agent:
+    build: .
+    container_name: autonomous-job-agent
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    env_file:
+      - .env
+    environment:
+      - PLAYWRIGHT_HEADLESS=true
+      - MULTI_USER_REQUIRED=true
+    volumes:
+      - ./data:/app/data
+      - ./runs:/app/runs

@@ -1,0 +1,1587 @@
+"""Local FastAPI web dashboard & QR-paired mobile companion for live logs, prompts, and Q&A."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+import secrets
+import socket
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Optional
+
+import qrcode
+import qrcode.image.svg
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from pydantic import BaseModel
+
+from desktop_agent.config import AppConfig, load_config
+from desktop_agent.core.safety import SafetyController
+from desktop_agent.jobs.remote_login import RemoteBrowserLoginSession
+from desktop_agent.jobs.resume import extract_resume_text
+from desktop_agent.jobs.scheduler import FullDayJobHunter
+from desktop_agent.jobs.tracker import JobProfile, JobTrackerDB
+from desktop_agent.logging_utils import format_event_human, list_runs, load_run_events
+
+
+def get_lan_ip() -> str:
+    """Detect the machine's primary local network IPv4 address for mobile QR access."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+def build_qr_svg(url: str) -> str:
+    """Render a crisp inline SVG QR code with a white quiet zone."""
+    qr = qrcode.QRCode(border=2, box_size=8)
+    qr.add_data(url)
+    qr.make(fit=True)
+    img = qr.make_image(image_factory=qrcode.image.svg.SvgPathImage)
+    buf = io.BytesIO()
+    img.save(buf)
+    svg = buf.getvalue().decode("utf-8")
+    return svg.replace("<svg ", '<svg style="background:#fff;border-radius:8px;padding:6px;max-width:190px;height:auto;" ', 1)
+
+
+_DESKTOP_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Autonomous Desktop Agent</title>
+  <style>
+    :root { --bg:#0b1020; --card:#131a2e; --border:#24304d; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --danger:#ef4444; --ok:#22c55e; }
+    * { box-sizing: border-box; font-family: "Segoe UI", system-ui, sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); }
+    header { padding:16px 24px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
+    header h1 { margin:0; font-size:18px; color:var(--accent); }
+    main { display:grid; grid-template-columns: 390px 1fr; gap:16px; padding:16px 24px; max-width:1440px; margin:0 auto; }
+    @media (max-width: 900px) { main { grid-template-columns: 1fr; padding:12px; } }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:16px; }
+    textarea, input, select { width:100%; background:#0b1020; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px 10px; margin-top:6px; margin-bottom:12px; }
+    button { border:none; border-radius:6px; padding:9px 14px; font-weight:600; cursor:pointer; color:#fff; background:#0284c7; }
+    button.danger { background:var(--danger); }
+    button.secondary { background:#334155; }
+    .row { display:flex; gap:8px; align-items:center; }
+    .log { max-height:420px; overflow:auto; font-family:Consolas, monospace; font-size:12px; background:#080c17; padding:10px; border-radius:6px; border:1px solid var(--border); }
+    .log-item { padding:6px 0; border-bottom:1px solid #182238; word-break:break-word; }
+    img.preview { width:100%; border-radius:8px; border:1px solid var(--border); margin-top:10px; background:#000; }
+    .runs-list { max-height:200px; overflow:auto; font-size:13px; }
+    .run-row { padding:8px; border-bottom:1px solid var(--border); cursor:pointer; }
+    .run-row:hover { background:#1a233d; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; background:#1e293b; color:var(--accent); }
+    .ask-box { display:none; background:#1e1b4b; border:1px solid #818cf8; border-radius:8px; padding:12px; margin-bottom:12px; }
+    .ask-box h4 { margin:0 0 6px 0; color:#c7d2fe; }
+    .qr-box { text-align:center; padding-top:6px; }
+    .qr-url { font-size:11px; color:var(--muted); word-break:break-all; margin:8px 0; }
+    .tabs { display:flex; gap:8px; padding:10px 24px 0 24px; max-width:1440px; margin:0 auto; }
+    .tab-btn { background:#131a2e; border:1px solid var(--border); color:var(--muted); border-radius:8px 8px 0 0; padding:10px 16px; cursor:pointer; font-weight:600; }
+    .tab-btn.active { background:#0284c7; color:#fff; border-color:#0284c7; }
+    .tab-panel { display:none; }
+    .tab-panel.active { display:grid; grid-template-columns: 390px 1fr; gap:16px; padding:16px 24px; max-width:1440px; margin:0 auto; }
+    @media (max-width: 900px) { .tab-panel.active { grid-template-columns: 1fr; padding:12px; } }
+    .kpi-grid { display:grid; grid-template-columns: repeat(5, 1fr); gap:10px; margin-bottom:14px; }
+    @media (max-width: 700px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    .remote-box { display:none; margin-top:12px; padding:12px; background:#0b1020; border:1px solid var(--accent); border-radius:8px; }
+    .remote-frame { width:100%; border-radius:6px; border:1px solid var(--border); cursor:crosshair; display:block; }
+    .kpi { background:#0b1020; border:1px solid var(--border); border-radius:8px; padding:10px 12px; }
+    .kpi small { color:var(--muted); display:block; font-size:11px; }
+    .kpi strong { font-size:20px; color:var(--accent); }
+    table { width:100%; border-collapse:collapse; font-size:12px; }
+    th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); vertical-align:top; }
+    th { color:var(--muted); font-weight:600; }
+    .chk-row { display:flex; flex-wrap:wrap; gap:10px; margin:6px 0 12px 0; font-size:13px; }
+    .chk-row label { display:flex; align-items:center; gap:5px; width:auto; margin:0; }
+    .chk-row input { width:auto; margin:0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Autonomous Desktop Agent</h1>
+    <div class="row" style="flex-wrap:wrap;justify-content:flex-end;">
+      <span class="badge" style="background:#0f172a;color:#cbd5e1;">__USER_BADGE__</span>
+      <a href="/login" style="color:var(--accent);font-size:13px;text-decoration:none;">__AUTH_LINK_TEXT__</a>
+      <button id="logoutBtn" class="secondary" style="display:__LOGOUT_DISPLAY__;padding:5px 10px;font-size:12px;" onclick="logoutUser()">Sign Out</button>
+      <a href="/mobile?token=__PAIR_TOKEN__" style="color:var(--accent);font-size:13px;text-decoration:none;margin-right:4px;">Mobile View</a>
+      <span id="statusBadge" class="badge">Idle</span>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button id="tabBtnAgent" class="tab-btn active" onclick="switchTab('agent')">Desktop Agent</button>
+    <button id="tabBtnJobs" class="tab-btn" onclick="switchTab('jobs')">Job Hunter (LinkedIn & Naukri)</button>
+  </div>
+
+  <div style="max-width:1440px;margin:12px auto 0 auto;padding:0 24px;">
+    <div id="askBox" class="ask-box">
+      <h4>Agent Needs Your Input</h4>
+      <div id="askQuestion" style="margin-bottom:8px; font-size:14px;"></div>
+      <div class="row">
+        <input id="askAnswerInput" placeholder="Type your answer and press Enter..." style="margin:0; flex:1;" onkeydown="if(event.key==='Enter') submitAnswer()" />
+        <button onclick="submitAnswer()">Send Answer</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="panelAgent" class="tab-panel active">
+    <div>
+      <section class="card">
+        <h3 style="margin-top:0">Launch Task</h3>
+        <label>Task Instruction</label>
+        <textarea id="taskInput" rows="4" placeholder="e.g. Open Notepad, write a checklist, and save it to Desktop as checklist.txt"></textarea>
+        <div class="row">
+          <div style="flex:1">
+            <label>Provider</label>
+            <select id="providerSelect">
+              <option value="openai">openai</option>
+              <option value="gemini">gemini</option>
+              <option value="ollama">ollama (local $0)</option>
+              <option value="anthropic">anthropic</option>
+            </select>
+          </div>
+          <div style="flex:1">
+            <label>Mode</label>
+            <select id="modeSelect">
+              <option value="autonomous">autonomous</option>
+              <option value="supervised">supervised</option>
+            </select>
+          </div>
+        </div>
+        <label>Model</label>
+        <input id="modelInput" value="__DEFAULT_MODEL__" />
+        <div class="row">
+          <button id="startBtn" onclick="startTask()">Run Task</button>
+          <button id="pauseBtn" class="secondary" onclick="togglePause()">Pause</button>
+          <button id="stopBtn" class="danger" onclick="stopTask()">STOP</button>
+        </div>
+        <h4 style="margin-bottom:8px">Recent Runs</h4>
+        <div id="runsList" class="runs-list"></div>
+      </section>
+
+      <section class="card">
+        <h3 style="margin-top:0">Mobile Companion (Scan QR)</h3>
+        <div class="qr-box">
+          __QR_SVG__
+          <div class="qr-url"><a id="mobileUrlLink" href="__MOBILE_URL__" target="_blank" style="color:var(--accent)">__MOBILE_URL__</a></div>
+          <button class="secondary" style="font-size:12px;padding:6px 10px;" onclick="copyMobileUrl()">Copy Mobile Link</button>
+          <p style="font-size:12px;color:var(--muted);margin-bottom:0">
+            Scan on the same Wi-Fi to view real-time logs, answer agent questions, and send prompts from your phone.
+          </p>
+        </div>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <h3 style="margin:0">Live Execution & Screen</h3>
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;margin:0;width:auto;">
+          <input id="rawToggle" type="checkbox" style="width:auto;margin:0;" /> Show raw JSON
+        </label>
+      </div>
+      <div id="liveLog" class="log"></div>
+      <img id="screenPreview" class="preview" style="display:none" alt="Live screenshot preview" />
+    </section>
+  </div>
+
+  <div id="panelJobs" class="tab-panel">
+    <div>
+      <section class="card">
+        <h3 style="margin-top:0">Resume & Job Profile</h3>
+        <label>Upload Resume (PDF / TXT)</label>
+        <div class="row" style="margin-bottom:10px;">
+          <input id="resumeFile" type="file" accept=".pdf,.txt" style="margin:0;" />
+          <button class="secondary" onclick="uploadResume()">Upload</button>
+        </div>
+        <label>Resume File Path (for portal upload)</label>
+        <input id="jobResumePath" placeholder="C:\\Users\\...\\Downloads\\Annamalai Resume.pdf" />
+        <div id="resumeStatus" style="font-size:11px;color:var(--muted);margin:-8px 0 10px 0;"></div>
+
+        <label>Skills / Target Keywords</label>
+        <input id="jobKeywords" placeholder=".NET, C#, SQL, React, Vue.js" />
+        <div class="row">
+          <div style="flex:1"><label>Experience (yrs)</label><input id="jobExp" /></div>
+          <div style="flex:1"><label>Current CTC</label><input id="jobCurrentCtc" placeholder="e.g. 8" /></div>
+          <div style="flex:1"><label>Expected CTC</label><input id="jobCtc" /></div>
+          <div style="flex:1"><label>Notice (days)</label><input id="jobNotice" /></div>
+        </div>
+        <label>Extra Profile / Auto-Fill Facts (optional)</label>
+        <input id="jobExtraFacts" placeholder="e.g. City: Chennai, Willing to relocate: Yes, B.E. CSE" />
+        <div class="chk-row" style="margin-top:0;">
+          <label><input id="jobAutoFill" type="checkbox" checked /> Auto-fill all screening questions from profile & resume (don't pause to ask)</label>
+        </div>
+        <div class="row">
+          <div style="flex:1"><label>Location</label><input id="jobLocation" /></div>
+          <div style="flex:1"><label>Posted Within (hrs)</label><input id="jobHours" type="number" /></div>
+        </div>
+        <div class="row">
+          <div style="flex:1"><label>Jobs / Cycle</label><input id="jobMaxCycle" type="number" /></div>
+          <div style="flex:1"><label>Min Match (%)</label><input id="jobMinMatch" type="number" min="0" max="100" /></div>
+          <div style="flex:1"><label>Poll Every (min)</label><input id="jobInterval" type="number" /></div>
+        </div>
+
+        <label>Platforms</label>
+        <div class="chk-row">
+          <label><input id="platLinkedin" type="checkbox" checked /> LinkedIn (Easy Apply only)</label>
+          <label><input id="platNaukri" type="checkbox" checked /> Naukri (Direct apply)</label>
+        </div>
+
+        <label>Referral Outreach Targets (per company)</label>
+        <div class="chk-row">
+          <label><input id="refEnabled" type="checkbox" checked /> Auto-send Referrals</label>
+          <label><input id="refHr" type="checkbox" checked /> HR / Recruiter</label>
+          <label><input id="refFounder" type="checkbox" checked /> Founder / CEO</label>
+          <label><input id="refRole" type="checkbox" checked /> Same Role Employee</label>
+        </div>
+        <label>Max Referral Requests / Company</label>
+        <input id="refPerCompany" type="number" />
+        <label>Referral Note Template</label>
+        <textarea id="refTemplate" rows="3"></textarea>
+
+        <div class="row" style="flex-wrap:wrap;">
+          <button class="secondary" onclick="saveJobProfile()">Save Profile</button>
+          <button onclick="startJobHunter(true)">Start Full-Day Hunter</button>
+          <button class="secondary" onclick="startJobHunter(false)">Run One Cycle</button>
+          <button class="danger" onclick="stopJobHunter()">Stop Hunter</button>
+        </div>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+        <label style="margin-top:0;">Cloud / Mobile Account Login (Connect LinkedIn & Naukri)</label>
+        <div class="row" style="flex-wrap:wrap;margin-top:6px;">
+          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="startRemoteBrowser('linkedin')">Connect LinkedIn</button>
+          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="startRemoteBrowser('naukri')">Connect Naukri</button>
+          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="stopRemoteBrowser()">Save Session & Close</button>
+        </div>
+        <div id="remoteBrowserBox" class="remote-box">
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">
+            Tap inside the preview to focus fields/buttons, then type below (saved to your private browser session):
+          </div>
+          <img id="remoteBrowserImg" class="remote-frame" alt="Remote Browser Login" onclick="clickRemoteBrowser(event)" />
+          <div class="row" style="margin-top:8px;">
+            <input id="remoteTypeInput" placeholder="Type email / password / OTP..." style="margin:0;flex:1;" onkeydown="if(event.key==='Enter') sendRemoteType()" />
+            <button style="padding:8px 12px;font-size:12px;" onclick="sendRemoteType()">Type</button>
+            <button class="secondary" style="padding:8px 10px;font-size:12px;" onclick="sendRemoteKey('Enter')">Enter</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div>
+      <section class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <h3 style="margin:0">Applied Jobs & Referral Tracker</h3>
+          <div class="row">
+            <span id="hunterStatusBadge" class="badge">Hunter Idle</span>
+            <button class="secondary" style="padding:6px 10px;font-size:12px;" onclick="loadJobTracker()">Refresh</button>
+            <button class="secondary" style="padding:6px 10px;font-size:12px;" onclick="exportJobsCsv()">Export CSV</button>
+          </div>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi"><small>Total Jobs Applied</small><strong id="kpiTotal">0</strong></div>
+          <div class="kpi"><small>Applied Today</small><strong id="kpiToday">0</strong></div>
+          <div class="kpi"><small>Referrals Sent (Employees)</small><strong id="kpiReferrals">0</strong></div>
+          <div class="kpi"><small>Companies Contacted</small><strong id="kpiCompanies">0</strong></div>
+          <div class="kpi"><small>HR Emails Found</small><strong id="kpiHrEmails">0</strong></div>
+        </div>
+        <input id="trackerFilter" placeholder="Filter by company, job title, or HR email..." oninput="renderTrackerTable()" style="margin-top:0;" />
+        <div style="max-height:320px;overflow:auto;border:1px solid var(--border);border-radius:8px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Platform</th>
+                <th>Company Name</th>
+                <th>Job Title</th>
+                <th>Status</th>
+                <th>Match</th>
+                <th>HR Email</th>
+                <th>Referrals Sent (Employees)</th>
+                <th>Job URL</th>
+              </tr>
+            </thead>
+            <tbody id="trackerTableBody"></tbody>
+          </table>
+        </div>
+        <div id="hrContactsBox" style="margin-top:10px;font-size:12px;color:var(--muted);"></div>
+      </section>
+
+      <section class="card">
+        <h3 style="margin-top:0">Job Hunter Live Logs</h3>
+        <div id="hunterLog" class="log" style="max-height:240px;"></div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    const TOKEN = "__PAIR_TOKEN__";
+    const logEl = document.getElementById('liveLog');
+    const imgEl = document.getElementById('screenPreview');
+    const badgeEl = document.getElementById('statusBadge');
+
+    function addLog(text, color = '') {
+      const div = document.createElement('div');
+      div.className = 'log-item';
+      if (color) div.style.color = color;
+      div.style.whiteSpace = 'pre-wrap';
+      div.textContent = text;
+      logEl.prepend(div);
+    }
+
+    function applyEvent(msg) {
+      const showRaw = document.getElementById('rawToggle')?.checked;
+      if (msg.type === 'run_started') {
+        badgeEl.textContent = `Running (${msg.model})`;
+        logEl.innerHTML = '';
+        imgEl.style.display = 'none';
+        document.getElementById('askBox').style.display = 'none';
+      } else if (msg.type === 'ask_user') {
+        badgeEl.textContent = 'Waiting for input';
+        document.getElementById('askQuestion').textContent = msg.question || '';
+        document.getElementById('askAnswerInput').value = '';
+        document.getElementById('askBox').style.display = 'block';
+        document.getElementById('askAnswerInput').focus();
+      } else if (msg.type === 'user_answered') {
+        document.getElementById('askBox').style.display = 'none';
+      } else if (msg.type === 'observation') {
+        badgeEl.textContent = `Step ${msg.step}`;
+        if (msg.screenshot && msg.run_id) {
+          imgEl.style.display = 'block';
+          imgEl.src = `/api/runs/${msg.run_id}/${msg.screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
+        }
+      } else if (msg.type === 'stopped') {
+        badgeEl.textContent = 'Stopped';
+        document.getElementById('askBox').style.display = 'none';
+      } else if (msg.type === 'run_finished') {
+        badgeEl.textContent = msg.status || 'Done';
+        document.getElementById('askBox').style.display = 'none';
+        loadRuns();
+      }
+
+      if (showRaw) {
+        addLog(JSON.stringify(msg));
+      } else if (msg.human) {
+        const isErr = msg.type === 'stopped' || msg.capture_error || (msg.type === 'tool_result' && msg.result?.ok === false);
+        const isQ = msg.type === 'ask_user' || msg.type === 'user_answered';
+        const isDone = msg.type === 'run_finished' && msg.status === 'success';
+        const col = isErr ? '#fca5a5' : (isQ ? '#c4b5fd' : (isDone ? '#86efac' : ''));
+        addLog(msg.human, col);
+        const hLog = document.getElementById('hunterLog');
+        if (hLog) {
+          const hd = document.createElement('div');
+          hd.className = 'log-item';
+          if (col) hd.style.color = col;
+          hd.style.whiteSpace = 'pre-wrap';
+          hd.textContent = msg.human;
+          hLog.prepend(hd);
+        }
+      }
+      if (msg.type === 'job_tracked' || msg.type === 'hunter_cycle_started' || msg.type === 'hunter_waiting' || msg.type === 'hunter_stopped') {
+        loadJobTracker();
+      }
+    }
+
+    function connectWS() {
+      const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${wsProto}//${location.host}/ws?token=${encodeURIComponent(TOKEN)}`);
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'sync') {
+          badgeEl.textContent = msg.status || 'Idle';
+          logEl.innerHTML = '';
+          for (const e of (msg.events || [])) applyEvent(e);
+          if (msg.pending_question) {
+            document.getElementById('askQuestion').textContent = msg.pending_question;
+            document.getElementById('askBox').style.display = 'block';
+          }
+          if (msg.latest_screenshot) {
+            imgEl.style.display = 'block';
+            imgEl.src = `${msg.latest_screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
+          }
+        } else {
+          applyEvent(msg);
+        }
+      };
+      ws.onclose = () => setTimeout(connectWS, 2000);
+    }
+
+    async function submitAnswer() {
+      const inp = document.getElementById('askAnswerInput');
+      const answer = inp.value;
+      const res = await fetch('/api/answer', { method:'POST', headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN}, body:JSON.stringify({ answer }) });
+      if (!res.ok) alert(await res.text());
+      document.getElementById('askBox').style.display = 'none';
+    }
+
+    async function startTask() {
+      const task = document.getElementById('taskInput').value.trim();
+      if (!task) return;
+      const body = {
+        task,
+        provider: document.getElementById('providerSelect').value,
+        model: document.getElementById('modelInput').value.trim(),
+        mode: document.getElementById('modeSelect').value
+      };
+      const res = await fetch('/api/run', { method:'POST', headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN}, body:JSON.stringify(body) });
+      if (!res.ok) alert(await res.text());
+    }
+
+    async function stopTask() { await fetch('/api/stop', { method:'POST', headers:{'X-Agent-Token': TOKEN} }); }
+    async function togglePause() {
+      const res = await fetch('/api/pause', { method:'POST', headers:{'X-Agent-Token': TOKEN} });
+      const data = await res.json();
+      document.getElementById('pauseBtn').textContent = data.paused ? 'Resume' : 'Pause';
+    }
+
+    async function loadRuns() {
+      const res = await fetch('/api/runs', { headers:{'X-Agent-Token': TOKEN} });
+      const runs = await res.json();
+      const box = document.getElementById('runsList');
+      box.innerHTML = '';
+      for (const r of runs.slice(0, 15)) {
+        const div = document.createElement('div');
+        div.className = 'run-row';
+        div.innerHTML = `<strong>${r.run_id}</strong> <span class="badge">${r.status || 'running'}</span><br/><small>${(r.task || '').slice(0, 70)}</small>`;
+        div.onclick = () => inspectRun(r.run_id);
+        box.appendChild(div);
+      }
+    }
+
+    async function inspectRun(runId) {
+      const res = await fetch(`/api/runs/${runId}/events`, { headers:{'X-Agent-Token': TOKEN} });
+      const events = await res.json();
+      logEl.innerHTML = '';
+      for (const ev of events) applyEvent(ev);
+      const lastShot = events.slice().reverse().find(e => e.screenshot);
+      if (lastShot) {
+        imgEl.style.display = 'block';
+        imgEl.src = `/api/runs/${runId}/${lastShot.screenshot}?token=${encodeURIComponent(TOKEN)}`;
+      } else {
+        imgEl.style.display = 'none';
+      }
+    }
+
+    function copyMobileUrl() {
+      navigator.clipboard?.writeText(document.getElementById('mobileUrlLink').href);
+    }
+
+    function switchTab(tab) {
+      document.getElementById('tabBtnAgent').classList.toggle('active', tab === 'agent');
+      document.getElementById('tabBtnJobs').classList.toggle('active', tab === 'jobs');
+      document.getElementById('panelAgent').classList.toggle('active', tab === 'agent');
+      document.getElementById('panelJobs').classList.toggle('active', tab === 'jobs');
+      if (tab === 'jobs') { loadJobProfile(); loadJobTracker(); }
+    }
+
+    let cachedApps = [];
+    async function loadJobProfile() {
+      const res = await fetch('/api/jobs/profile', { headers:{'X-Agent-Token': TOKEN} });
+      const p = await res.json();
+      document.getElementById('jobResumePath').value = p.resume_path || '';
+      document.getElementById('resumeStatus').textContent = p.resume_text ? `Extracted ${p.resume_text.length} chars from resume` : 'No resume text extracted yet';
+      document.getElementById('jobKeywords').value = p.keywords || '';
+      document.getElementById('jobExp').value = p.experience_years || '';
+      document.getElementById('jobCurrentCtc').value = p.current_ctc || '';
+      document.getElementById('jobCtc').value = p.expected_ctc || '';
+      document.getElementById('jobNotice').value = p.notice_period_days || '';
+      document.getElementById('jobExtraFacts').value = p.extra_facts || '';
+      document.getElementById('jobAutoFill').checked = p.auto_fill_all !== false;
+      document.getElementById('jobLocation').value = p.locations || '';
+      document.getElementById('jobHours').value = p.posted_within_hours || 24;
+      document.getElementById('jobMaxCycle').value = p.max_jobs_per_cycle || 10;
+      document.getElementById('jobMinMatch').value = p.min_match_score ?? 50;
+      document.getElementById('jobInterval').value = p.poll_interval_minutes || 15;
+      const plats = (p.platforms || []).map(x => x.toLowerCase());
+      document.getElementById('platLinkedin').checked = plats.includes('linkedin');
+      document.getElementById('platNaukri').checked = plats.includes('naukri');
+      document.getElementById('refEnabled').checked = !!p.enable_referrals;
+      const targets = p.referral_targets || [];
+      document.getElementById('refHr').checked = targets.includes('HR / Recruiter');
+      document.getElementById('refFounder').checked = targets.includes('Founder / CEO');
+      document.getElementById('refRole').checked = targets.includes('Same Role Employee');
+      document.getElementById('refPerCompany').value = p.referrals_per_company || 4;
+      document.getElementById('refTemplate').value = p.referral_message_template || '';
+    }
+
+    function collectJobProfile() {
+      const platforms = [];
+      if (document.getElementById('platLinkedin').checked) platforms.push('linkedin');
+      if (document.getElementById('platNaukri').checked) platforms.push('naukri');
+      const referral_targets = [];
+      if (document.getElementById('refHr').checked) referral_targets.push('HR / Recruiter');
+      if (document.getElementById('refFounder').checked) referral_targets.push('Founder / CEO');
+      if (document.getElementById('refRole').checked) referral_targets.push('Same Role Employee');
+      return {
+        resume_path: document.getElementById('jobResumePath').value.trim(),
+        keywords: document.getElementById('jobKeywords').value.trim(),
+        experience_years: document.getElementById('jobExp').value.trim(),
+        current_ctc: document.getElementById('jobCurrentCtc').value.trim(),
+        expected_ctc: document.getElementById('jobCtc').value.trim(),
+        notice_period_days: document.getElementById('jobNotice').value.trim(),
+        extra_facts: document.getElementById('jobExtraFacts').value.trim(),
+        auto_fill_all: document.getElementById('jobAutoFill').checked,
+        locations: document.getElementById('jobLocation').value.trim(),
+        posted_within_hours: parseInt(document.getElementById('jobHours').value || '24', 10),
+        max_jobs_per_cycle: parseInt(document.getElementById('jobMaxCycle').value || '10', 10),
+        min_match_score: parseInt(document.getElementById('jobMinMatch').value || '50', 10),
+        poll_interval_minutes: parseInt(document.getElementById('jobInterval').value || '15', 10),
+        platforms,
+        enable_referrals: document.getElementById('refEnabled').checked,
+        referral_targets,
+        referrals_per_company: parseInt(document.getElementById('refPerCompany').value || '4', 10),
+        referral_message_template: document.getElementById('refTemplate').value
+      };
+    }
+
+    async function saveJobProfile() {
+      const res = await fetch('/api/jobs/profile', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify(collectJobProfile())
+      });
+      if (!res.ok) return alert(await res.text());
+      await loadJobProfile();
+    }
+
+    async function uploadResume() {
+      const inp = document.getElementById('resumeFile');
+      if (!inp.files.length) return alert('Choose a PDF or TXT resume first.');
+      const fd = new FormData();
+      fd.append('file', inp.files[0]);
+      const res = await fetch('/api/jobs/resume', { method:'POST', headers:{'X-Agent-Token': TOKEN}, body:fd });
+      if (!res.ok) return alert(await res.text());
+      await loadJobProfile();
+    }
+
+    async function startJobHunter(fullDay) {
+      await saveJobProfile();
+      const res = await fetch('/api/jobs/start', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify({ full_day: fullDay })
+      });
+      if (!res.ok) alert(await res.text());
+      loadJobTracker();
+    }
+
+    async function stopJobHunter() {
+      await fetch('/api/jobs/stop', { method:'POST', headers:{'X-Agent-Token': TOKEN} });
+      loadJobTracker();
+    }
+
+    async function loadJobTracker() {
+      const res = await fetch('/api/jobs/tracker', { headers:{'X-Agent-Token': TOKEN} });
+      const data = await res.json();
+      document.getElementById('kpiTotal').textContent = data.stats.total_applied;
+      document.getElementById('kpiToday').textContent = data.stats.applied_today;
+      document.getElementById('kpiReferrals').textContent = data.stats.total_referrals;
+      document.getElementById('kpiCompanies').textContent = data.stats.companies_count;
+      const hrEl = document.getElementById('kpiHrEmails');
+      if (hrEl) hrEl.textContent = data.stats.hr_emails_count ?? (data.hr_contacts || []).length;
+      document.getElementById('hunterStatusBadge').textContent = data.hunter?.status || 'Idle';
+      cachedApps = data.applications || [];
+      renderTrackerTable();
+      const box = document.getElementById('hrContactsBox');
+      if (box) {
+        const hrs = data.hr_contacts || [];
+        box.innerHTML = hrs.length
+          ? `<strong>Extracted HR Emails:</strong> ` + hrs.slice(0, 12).map(c => `<span class="badge" style="margin:2px;">${c.company}: <a href="mailto:${c.hr_email}" style="color:var(--accent)">${c.hr_email}</a></span>`).join(' ')
+          : '';
+      }
+    }
+
+    function renderTrackerTable() {
+      const q = (document.getElementById('trackerFilter').value || '').toLowerCase();
+      const body = document.getElementById('trackerTableBody');
+      body.innerHTML = '';
+      for (const a of cachedApps) {
+        if (q && !(a.company || '').toLowerCase().includes(q) && !(a.job_title || '').toLowerCase().includes(q) && !(a.hr_email || '').toLowerCase().includes(q)) continue;
+        const tr = document.createElement('tr');
+        const bd = Object.entries(a.referral_breakdown || {}).map(([k, v]) => `${k}: ${v}`).join(' • ');
+        const ts = (a.created_at || '').slice(0, 16).replace('T', ' ');
+        const scoreCell = a.match_score ? `<span class="badge">${a.match_score}%</span>` : '-';
+        const emailCell = a.hr_email ? `<a href="mailto:${a.hr_email}" style="color:var(--accent)">${a.hr_email}</a>` : '-';
+        const linkCell = a.job_url ? `<a href="${a.job_url}" target="_blank" style="color:var(--accent)">Open Job</a>` : '-';
+        tr.innerHTML = `<td>${ts}</td><td>${a.platform}</td><td><strong>${a.company}</strong></td><td>${a.job_title}</td><td><span class="badge">${a.status}</span></td><td>${scoreCell}</td><td>${emailCell}</td><td><strong>${a.referral_count || 0}</strong>${bd ? `<br/><small style="color:var(--muted)">${bd}</small>` : ''}</td><td>${linkCell}</td>`;
+        body.appendChild(tr);
+      }
+    }
+
+    function exportJobsCsv() {
+      window.open(`/api/jobs/export.csv?token=${encodeURIComponent(TOKEN)}`, '_blank');
+    }
+
+    async function logoutUser() {
+      await fetch('/api/auth/logout', { method:'POST', headers:{'X-Agent-Token': TOKEN} });
+      location.href = '/login';
+    }
+
+    let remoteTimer = null;
+    async function startRemoteBrowser(platform) {
+      const res = await fetch('/api/jobs/browser/start', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify({ platform })
+      });
+      if (!res.ok) return alert(await res.text());
+      document.getElementById('remoteBrowserBox').style.display = 'block';
+      refreshRemoteFrame();
+      if (remoteTimer) clearInterval(remoteTimer);
+      remoteTimer = setInterval(refreshRemoteFrame, 1400);
+    }
+
+    async function refreshRemoteFrame() {
+      const box = document.getElementById('remoteBrowserBox');
+      if (!box || box.style.display === 'none') return;
+      const res = await fetch(`/api/jobs/browser/frame?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`, {
+        headers:{'X-Agent-Token': TOKEN}
+      });
+      if (res.status === 200) {
+        const blob = await res.blob();
+        const img = document.getElementById('remoteBrowserImg');
+        if (img.dataset.objUrl) URL.revokeObjectURL(img.dataset.objUrl);
+        const objUrl = URL.createObjectURL(blob);
+        img.dataset.objUrl = objUrl;
+        img.src = objUrl;
+      }
+    }
+
+    async function clickRemoteBrowser(ev) {
+      const img = document.getElementById('remoteBrowserImg');
+      const rect = img.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const x = Math.round(((ev.clientX - rect.left) / rect.width) * 1366);
+      const y = Math.round(((ev.clientY - rect.top) / rect.height) * 820);
+      await fetch('/api/jobs/browser/click', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify({ x, y })
+      });
+      setTimeout(refreshRemoteFrame, 450);
+    }
+
+    async function sendRemoteType() {
+      const inp = document.getElementById('remoteTypeInput');
+      const text = inp.value;
+      if (!text) return;
+      inp.value = '';
+      await fetch('/api/jobs/browser/type', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify({ text })
+      });
+      setTimeout(refreshRemoteFrame, 450);
+    }
+
+    async function sendRemoteKey(key) {
+      await fetch('/api/jobs/browser/key', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify({ key })
+      });
+      setTimeout(refreshRemoteFrame, 450);
+    }
+
+    async function stopRemoteBrowser() {
+      if (remoteTimer) { clearInterval(remoteTimer); remoteTimer = null; }
+      await fetch('/api/jobs/browser/stop', { method:'POST', headers:{'X-Agent-Token': TOKEN} });
+      document.getElementById('remoteBrowserBox').style.display = 'none';
+    }
+
+    connectWS();
+    loadRuns();
+    loadJobProfile();
+    loadJobTracker();
+    if (new URLSearchParams(location.search).get('tab') === 'jobs') switchTab('jobs');
+  </script>
+</body>
+</html>
+"""
+
+
+_MOBILE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>Desktop Agent — Mobile Remote</title>
+  <style>
+    :root { --bg:#090d1a; --card:#131a2e; --border:#24304d; --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --danger:#ef4444; --warn:#f59e0b; }
+    * { box-sizing:border-box; font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); padding-bottom:32px; }
+    header { position:sticky; top:0; z-index:10; background:#0f172a; border-bottom:1px solid var(--border); padding:12px 14px; display:flex; justify-content:space-between; align-items:center; }
+    header h1 { margin:0; font-size:16px; color:var(--accent); }
+    .wrap { max-width:600px; margin:0 auto; padding:12px; display:flex; flex-direction:column; gap:12px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; }
+    .badge { display:inline-block; padding:4px 10px; border-radius:999px; font-size:12px; background:#1e293b; color:var(--accent); font-weight:600; }
+    textarea, input { width:100%; background:#090d1a; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:11px 12px; font-size:16px; margin-top:6px; margin-bottom:10px; }
+    .row { display:flex; gap:8px; }
+    button { flex:1; border:none; border-radius:8px; padding:12px 14px; font-size:15px; font-weight:600; color:#fff; background:#0284c7; cursor:pointer; }
+    button.secondary { background:#334155; }
+    button.danger { background:var(--danger); }
+    .ask-card { display:none; background:#2e1065; border:2px solid #a855f7; border-radius:12px; padding:14px; }
+    .ask-card h3 { margin:0 0 8px 0; color:#e9d5ff; font-size:16px; }
+    .log { max-height:46vh; overflow:auto; font-family:ui-monospace, Consolas, monospace; font-size:12px; background:#060913; padding:10px; border-radius:8px; border:1px solid var(--border); }
+    .log-item { padding:7px 0; border-bottom:1px solid #182238; word-break:break-word; }
+    .log-item.q { color:#e9d5ff; font-weight:600; }
+    .log-item.err { color:#fca5a5; }
+    img.preview { width:100%; border-radius:8px; border:1px solid var(--border); margin-top:8px; display:none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Desktop Agent Remote</h1>
+    <div class="row" style="gap:6px;flex:0 0 auto;align-items:center;">
+      <a href="/?tab=jobs" style="color:var(--accent);font-size:12px;text-decoration:none;">Job Hunter</a>
+      <a href="/login" style="color:var(--muted);font-size:12px;text-decoration:none;">Account</a>
+      <span id="statusBadge" class="badge">Connecting...</span>
+    </div>
+  </header>
+
+  <div class="wrap">
+    <section id="askCard" class="ask-card">
+      <h3>Agent Needs Your Answer</h3>
+      <div id="askQuestion" style="font-size:15px; line-height:1.4; margin-bottom:10px;"></div>
+      <input id="askAnswerInput" placeholder="Type your reply..." onkeydown="if(event.key==='Enter') submitAnswer()" />
+      <button onclick="submitAnswer()">Send Answer to Agent</button>
+    </section>
+
+    <section class="card">
+      <label style="font-size:13px; color:var(--muted);">Send Prompt / New Task to PC</label>
+      <textarea id="taskInput" rows="3" placeholder="e.g. Open Chrome and search weather, or organize Downloads"></textarea>
+      <div class="row">
+        <button onclick="startTask()">Run</button>
+        <button id="pauseBtn" class="secondary" onclick="togglePause()">Pause</button>
+        <button class="danger" onclick="stopTask()">STOP</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <strong style="font-size:14px;">Live Logs</strong>
+        <span id="connState" style="font-size:11px; color:var(--muted);">WS: connecting</span>
+      </div>
+      <div id="liveLog" class="log"></div>
+      <img id="screenPreview" class="preview" alt="Live PC Screen" />
+    </section>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    const TOKEN = params.get('token') || "__PAIR_TOKEN__";
+    const logEl = document.getElementById('liveLog');
+    const imgEl = document.getElementById('screenPreview');
+    const badgeEl = document.getElementById('statusBadge');
+    const connEl = document.getElementById('connState');
+
+    function addLog(text, cls = '') {
+      const div = document.createElement('div');
+      div.className = 'log-item ' + cls;
+      div.style.whiteSpace = 'pre-wrap';
+      div.textContent = text;
+      logEl.prepend(div);
+    }
+
+    function showQuestion(q) {
+      document.getElementById('askQuestion').textContent = q || '';
+      document.getElementById('askAnswerInput').value = '';
+      document.getElementById('askCard').style.display = 'block';
+      badgeEl.textContent = 'Needs Answer';
+      navigator.vibrate?.([150, 80, 150]);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function applyEvent(msg) {
+      if (msg.type === 'run_started') {
+        badgeEl.textContent = 'Running';
+        logEl.innerHTML = '';
+        imgEl.style.display = 'none';
+        document.getElementById('askCard').style.display = 'none';
+      } else if (msg.type === 'ask_user') {
+        showQuestion(msg.question);
+      } else if (msg.type === 'user_answered') {
+        document.getElementById('askCard').style.display = 'none';
+      } else if (msg.type === 'observation') {
+        badgeEl.textContent = `Step ${msg.step}`;
+        if (msg.screenshot && msg.run_id) {
+          imgEl.style.display = 'block';
+          imgEl.src = `/api/runs/${msg.run_id}/${msg.screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
+        }
+      } else if (msg.type === 'stopped') {
+        badgeEl.textContent = 'Stopped';
+        document.getElementById('askCard').style.display = 'none';
+      } else if (msg.type === 'run_finished') {
+        badgeEl.textContent = msg.status || 'Done';
+        document.getElementById('askCard').style.display = 'none';
+      }
+
+      if (msg.human) {
+        const isErr = msg.type === 'stopped' || msg.capture_error || (msg.type === 'tool_result' && msg.result?.ok === false);
+        const isQ = msg.type === 'ask_user' || msg.type === 'user_answered';
+        addLog(msg.human, isErr ? 'err' : (isQ ? 'q' : ''));
+      }
+    }
+
+    function connectWS() {
+      const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${wsProto}//${location.host}/ws?token=${encodeURIComponent(TOKEN)}`);
+      ws.onopen = () => { connEl.textContent = 'WS: live'; };
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'sync') {
+          badgeEl.textContent = msg.status || 'Idle';
+          logEl.innerHTML = '';
+          for (const e of (msg.events || [])) applyEvent(e);
+          if (msg.pending_question) showQuestion(msg.pending_question);
+          if (msg.latest_screenshot) {
+            imgEl.style.display = 'block';
+            imgEl.src = `${msg.latest_screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
+          }
+        } else {
+          applyEvent(msg);
+        }
+      };
+      ws.onclose = () => {
+        connEl.textContent = 'WS: reconnecting...';
+        setTimeout(connectWS, 2000);
+      };
+    }
+
+    async function submitAnswer() {
+      const inp = document.getElementById('askAnswerInput');
+      const answer = inp.value;
+      const res = await fetch(`/api/answer?token=${encodeURIComponent(TOKEN)}`, {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify({ answer })
+      });
+      if (!res.ok) alert(await res.text());
+      document.getElementById('askCard').style.display = 'none';
+    }
+
+    async function startTask() {
+      const inp = document.getElementById('taskInput');
+      const task = inp.value.trim();
+      if (!task) return;
+      const res = await fetch(`/api/run?token=${encodeURIComponent(TOKEN)}`, {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify({ task })
+      });
+      if (!res.ok) alert(await res.text());
+      else inp.value = '';
+    }
+
+    async function stopTask() {
+      await fetch(`/api/stop?token=${encodeURIComponent(TOKEN)}`, { method:'POST', headers:{'X-Agent-Token': TOKEN} });
+    }
+    async function togglePause() {
+      const res = await fetch(`/api/pause?token=${encodeURIComponent(TOKEN)}`, { method:'POST', headers:{'X-Agent-Token': TOKEN} });
+      const data = await res.json();
+      document.getElementById('pauseBtn').textContent = data.paused ? 'Resume' : 'Pause';
+    }
+
+    connectWS();
+  </script>
+</body>
+</html>
+"""
+
+
+_LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign In — Autonomous Job & Desktop Agent</title>
+  <style>
+    :root { --bg:#0b1020; --card:#131a2e; --border:#24304d; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --danger:#ef4444; }
+    * { box-sizing:border-box; font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px; background:var(--bg); color:var(--text); }
+    .box { width:100%; max-width:410px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:24px; }
+    h1 { margin:0 0 6px 0; font-size:20px; color:var(--accent); }
+    p { margin:0 0 18px 0; font-size:13px; color:var(--muted); }
+    .tabs { display:flex; gap:8px; margin-bottom:16px; }
+    .tabs button { flex:1; border:1px solid var(--border); background:#0b1020; color:var(--muted); padding:9px; border-radius:8px; cursor:pointer; font-weight:600; }
+    .tabs button.active { background:#0284c7; color:#fff; border-color:#0284c7; }
+    label { display:block; font-size:12px; color:var(--muted); margin-top:8px; }
+    input { width:100%; background:#0b1020; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:11px 12px; font-size:15px; margin-top:4px; }
+    .submit-btn { width:100%; margin-top:16px; padding:12px; border:none; border-radius:8px; background:#0284c7; color:#fff; font-size:15px; font-weight:600; cursor:pointer; }
+    .err { display:none; margin-top:10px; padding:9px 11px; border-radius:8px; background:#450a0a; border:1px solid var(--danger); color:#fecaca; font-size:13px; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>Autonomous Agent Cloud</h1>
+    <p>Sign in or create an account to manage your resume, Job Hunter, and referrals from desktop or mobile.</p>
+    <div class="tabs">
+      <button id="btnModeLogin" class="active" onclick="setMode('login')">Sign In</button>
+      <button id="btnModeReg" onclick="setMode('register')">Create Account</button>
+    </div>
+    <div id="nameWrap" style="display:none;">
+      <label>Full Name</label>
+      <input id="authName" placeholder="e.g. Annamalai" />
+    </div>
+    <label>Email</label>
+    <input id="authEmail" type="email" placeholder="you@example.com" />
+    <label>Password (min 6 chars)</label>
+    <input id="authPassword" type="password" placeholder="••••••" onkeydown="if(event.key==='Enter') submitAuth()" />
+    <button id="authSubmitBtn" class="submit-btn" onclick="submitAuth()">Sign In</button>
+    <div id="authErr" class="err"></div>
+  </div>
+  <script>
+    let mode = 'login';
+    function setMode(m) {
+      mode = m;
+      document.getElementById('btnModeLogin').classList.toggle('active', m === 'login');
+      document.getElementById('btnModeReg').classList.toggle('active', m === 'register');
+      document.getElementById('nameWrap').style.display = m === 'register' ? 'block' : 'none';
+      document.getElementById('authSubmitBtn').textContent = m === 'register' ? 'Create Account' : 'Sign In';
+      document.getElementById('authErr').style.display = 'none';
+    }
+    async function submitAuth() {
+      const errEl = document.getElementById('authErr');
+      errEl.style.display = 'none';
+      const body = {
+        email: document.getElementById('authEmail').value.trim(),
+        password: document.getElementById('authPassword').value,
+        name: document.getElementById('authName').value.trim()
+      };
+      const endpoint = mode === 'register' ? '/api/auth/register' : '/api/auth/login';
+      const res = await fetch(endpoint, {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(body)
+      });
+      if (!res.ok) {
+        let msg = await res.text();
+        try { msg = JSON.parse(msg).detail || msg; } catch {}
+        errEl.textContent = msg;
+        errEl.style.display = 'block';
+        return;
+      }
+      const nextTab = window.innerWidth < 760 ? '/?tab=jobs' : '/';
+      location.href = nextTab;
+    }
+  </script>
+</body>
+</html>
+"""
+
+
+class RunRequest(BaseModel):
+    task: str
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    mode: Optional[str] = None
+
+
+class AnswerRequest(BaseModel):
+    answer: str
+
+
+class JobStartRequest(BaseModel):
+    full_day: bool = True
+
+
+class AuthRequest(BaseModel):
+    email: str
+    password: str
+    name: str = ""
+
+
+class BrowserStartRequest(BaseModel):
+    platform: str = "linkedin"
+
+
+class BrowserClickRequest(BaseModel):
+    x: int
+    y: int
+
+
+class BrowserTypeRequest(BaseModel):
+    text: str
+
+
+class BrowserKeyRequest(BaseModel):
+    key: str = "Enter"
+
+
+class UserWorkspace:
+    """Isolated per-user live agent/job-hunter state, browser session, and WebSocket room."""
+
+    def __init__(self, user_id: str, parent: "DashboardState"):
+        self.user_id = user_id
+        self.parent = parent
+        self.active_safety: Optional[SafetyController] = None
+        self.active_thread: Optional[threading.Thread] = None
+        self.active_run_id: Optional[str] = None
+        self.clients: set[WebSocket] = set()
+        self.pending_question: Optional[str] = None
+        self.answer_event = threading.Event()
+        self.answer_value: str = ""
+        self.recent_events: list[dict[str, Any]] = []
+        self.status_label: str = "Idle"
+        self.latest_screenshot: Optional[str] = None
+        self.profile_dir = (
+            Path("data/browser_profile")
+            if user_id == "default"
+            else (Path("data/browser_profiles") / user_id)
+        )
+        self.job_hunter = FullDayJobHunter(
+            base_config=parent.base_config,
+            tracker=parent.job_tracker,
+            on_event=self.broadcast,
+            ask_user_callback=self.ask_user,
+            user_id=user_id,
+            profile_dir=self.profile_dir,
+        )
+        self.remote_login = RemoteBrowserLoginSession(self.profile_dir)
+
+    def ask_user(self, question: str) -> str:
+        self.pending_question = question
+        self.answer_value = ""
+        self.answer_event.clear()
+        self.broadcast({"type": "ask_user", "step": 0, "question": question})
+        while not self.answer_event.wait(timeout=0.25):
+            if self.active_safety and self.active_safety.stop_event.is_set():
+                self.pending_question = None
+                return "[User stopped the run]"
+            if self.job_hunter._stop_event.is_set():
+                self.pending_question = None
+                return "[User stopped the run]"
+        self.pending_question = None
+        return self.answer_value
+
+    def broadcast(self, event: dict[str, Any]) -> None:
+        if self.active_run_id and "run_id" not in event:
+            event["run_id"] = self.active_run_id
+        if "human" not in event:
+            event["human"] = format_event_human(event)
+
+        etype = event.get("type")
+        if etype == "run_started":
+            self.recent_events = [event]
+            self.status_label = f"Running ({event.get('model', '')})"
+            self.latest_screenshot = None
+        else:
+            self.recent_events.append(event)
+            if len(self.recent_events) > 250:
+                self.recent_events = self.recent_events[-250:]
+            if etype == "observation":
+                self.status_label = f"Step {event.get('step', 0)}"
+                if event.get("screenshot") and event.get("run_id"):
+                    self.latest_screenshot = f"/api/runs/{event['run_id']}/{event['screenshot']}"
+            elif etype == "ask_user":
+                self.status_label = "Waiting for input"
+            elif etype == "stopped":
+                self.status_label = "Stopped"
+            elif etype == "run_finished":
+                self.status_label = str(event.get("status") or "Done")
+
+        loop = self.parent.loop
+        if loop is None:
+            return
+        payload = json.dumps(event, default=str)
+        for ws in list(self.clients):
+            asyncio.run_coroutine_threadsafe(ws.send_text(payload), loop)
+
+
+class DashboardState:
+    def __init__(self, base_config: AppConfig, pairing_token: Optional[str] = None):
+        self.base_config = base_config
+        self.pairing_token = pairing_token or secrets.token_urlsafe(16)
+        self.lan_ip = get_lan_ip()
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.job_tracker = JobTrackerDB()
+        self._lock = threading.Lock()
+        self.workspaces: dict[str, UserWorkspace] = {}
+        self.default_workspace = self.for_user("default")
+
+    def for_user(self, user_id: str = "default") -> UserWorkspace:
+        uid = (user_id or "default").strip() or "default"
+        with self._lock:
+            ws = self.workspaces.get(uid)
+            if ws is None:
+                ws = UserWorkspace(uid, self)
+                self.workspaces[uid] = ws
+            return ws
+
+    # Compatibility delegates for existing single-user tests / callers
+    @property
+    def job_hunter(self) -> FullDayJobHunter:
+        return self.default_workspace.job_hunter
+
+    @property
+    def clients(self) -> set[WebSocket]:
+        return self.default_workspace.clients
+
+    @property
+    def pending_question(self) -> Optional[str]:
+        return self.default_workspace.pending_question
+
+    @pending_question.setter
+    def pending_question(self, value: Optional[str]) -> None:
+        self.default_workspace.pending_question = value
+
+    @property
+    def answer_event(self) -> threading.Event:
+        return self.default_workspace.answer_event
+
+    @property
+    def answer_value(self) -> str:
+        return self.default_workspace.answer_value
+
+    @answer_value.setter
+    def answer_value(self, value: str) -> None:
+        self.default_workspace.answer_value = value
+
+    @property
+    def recent_events(self) -> list[dict[str, Any]]:
+        return self.default_workspace.recent_events
+
+    @property
+    def status_label(self) -> str:
+        return self.default_workspace.status_label
+
+    @property
+    def active_run_id(self) -> Optional[str]:
+        return self.default_workspace.active_run_id
+
+    @active_run_id.setter
+    def active_run_id(self, value: Optional[str]) -> None:
+        self.default_workspace.active_run_id = value
+
+    @property
+    def latest_screenshot(self) -> Optional[str]:
+        return self.default_workspace.latest_screenshot
+
+    def ask_user(self, question: str) -> str:
+        return self.default_workspace.ask_user(question)
+
+    def broadcast(self, event: dict[str, Any]) -> None:
+        self.default_workspace.broadcast(event)
+
+    @property
+    def mobile_url(self) -> str:
+        return f"http://{self.lan_ip}:{self.base_config.ui.web_port}/mobile?token={self.pairing_token}"
+
+
+def _is_loopback_host(host: Optional[str]) -> bool:
+    return host in {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+def _multi_user_required() -> bool:
+    return os.getenv("MULTI_USER_REQUIRED", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _verify_http_auth(request: Request, state: DashboardState) -> None:
+    session_tok = (
+        request.cookies.get("agent_session")
+        or (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
+    )
+    if session_tok and state.job_tracker.get_user_by_session(session_tok):
+        return
+
+    client_host = request.client.host if request.client else None
+    if _is_loopback_host(client_host) and not _multi_user_required():
+        return
+    token = (
+        request.query_params.get("token")
+        or request.headers.get("x-agent-token")
+        or request.cookies.get("agent_token")
+        or ""
+    )
+    if token and secrets.compare_digest(token, state.pairing_token):
+        return
+    raise HTTPException(status_code=401, detail="Authentication required. Sign in or scan the QR code.")
+
+
+def _resolve_user_context(request: Request, state: DashboardState) -> tuple[str, Optional[dict[str, Any]]]:
+    """Authenticate request and return `(user_id, user_dict_or_None)`."""
+    session_tok = (
+        request.cookies.get("agent_session")
+        or (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
+    )
+    if session_tok:
+        user = state.job_tracker.get_user_by_session(session_tok)
+        if user:
+            return str(user["id"]), user
+
+    _verify_http_auth(request, state)
+    return "default", None
+
+
+def create_app(config: Optional[AppConfig] = None) -> FastAPI:
+    cfg = config or load_config()
+    state = DashboardState(cfg)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        state.loop = asyncio.get_running_loop()
+        yield
+
+    app = FastAPI(title="Autonomous Desktop Agent", lifespan=lifespan)
+    app.state.dashboard = state
+
+    @app.get("/login", response_class=HTMLResponse)
+    async def login_page() -> str:
+        return _LOGIN_HTML
+
+    @app.post("/api/auth/register")
+    async def api_auth_register(req: AuthRequest) -> JSONResponse:
+        try:
+            user = state.job_tracker.create_user(req.email, req.password, req.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        token = state.job_tracker.create_session(user["id"])
+        resp = JSONResponse({"ok": True, "user": user, "token": token})
+        resp.set_cookie("agent_session", token, httponly=True, samesite="lax", max_age=30 * 86400)
+        return resp
+
+    @app.post("/api/auth/login")
+    async def api_auth_login(req: AuthRequest) -> JSONResponse:
+        user = state.job_tracker.authenticate_user(req.email, req.password)
+        if not user:
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+        token = state.job_tracker.create_session(user["id"])
+        resp = JSONResponse({"ok": True, "user": user, "token": token})
+        resp.set_cookie("agent_session", token, httponly=True, samesite="lax", max_age=30 * 86400)
+        return resp
+
+    @app.post("/api/auth/logout")
+    async def api_auth_logout(request: Request) -> JSONResponse:
+        session_tok = request.cookies.get("agent_session") or ""
+        state.job_tracker.delete_session(session_tok)
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie("agent_session")
+        return resp
+
+    @app.get("/api/auth/me")
+    async def api_auth_me(request: Request) -> dict[str, Any]:
+        uid, user = _resolve_user_context(request, state)
+        return {"user_id": uid, "user": user, "multi_user_required": _multi_user_required()}
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index(request: Request) -> Response:
+        try:
+            uid, user = _resolve_user_context(request, state)
+        except HTTPException:
+            return RedirectResponse(url="/login", status_code=302)
+        mobile_url = state.mobile_url
+        qr_svg = build_qr_svg(mobile_url)
+        page = _DESKTOP_HTML.replace("__DEFAULT_MODEL__", cfg.llm.model)
+        page = page.replace("__PAIR_TOKEN__", state.pairing_token)
+        page = page.replace("__MOBILE_URL__", mobile_url)
+        page = page.replace("__QR_SVG__", qr_svg)
+        page = page.replace("__USER_BADGE__", user["email"] if user else "Local Mode")
+        page = page.replace("__AUTH_LINK_TEXT__", "Switch User" if user else "Sign In / Sign Up")
+        page = page.replace("__LOGOUT_DISPLAY__", "inline-block" if user else "none")
+        page = page.replace(f'<option value="{cfg.llm.provider}">', f'<option value="{cfg.llm.provider}" selected>')
+        return HTMLResponse(content=page)
+
+    @app.get("/mobile", response_class=HTMLResponse)
+    async def mobile_index(request: Request) -> Response:
+        try:
+            _uid, _user = _resolve_user_context(request, state)
+        except HTTPException:
+            return RedirectResponse(url="/login", status_code=302)
+        page = _MOBILE_HTML.replace("__PAIR_TOKEN__", state.pairing_token)
+        resp = HTMLResponse(content=page)
+        resp.set_cookie("agent_token", state.pairing_token, httponly=False, samesite="lax")
+        return resp
+
+    @app.get("/api/qr")
+    async def api_qr(request: Request) -> dict[str, Any]:
+        _resolve_user_context(request, state)
+        return {
+            "url": state.mobile_url,
+            "lan_ip": state.lan_ip,
+            "port": cfg.ui.web_port,
+            "svg": build_qr_svg(state.mobile_url),
+        }
+
+    @app.get("/api/runs")
+    async def api_list_runs(request: Request) -> list[dict[str, Any]]:
+        _resolve_user_context(request, state)
+        return list_runs(cfg.logging.runs_dir)
+
+    @app.get("/api/runs/{run_id}/events")
+    async def api_run_events(run_id: str, request: Request) -> list[dict[str, Any]]:
+        _resolve_user_context(request, state)
+        run_dir = Path(cfg.logging.runs_dir) / run_id
+        if not run_dir.exists():
+            raise HTTPException(status_code=404, detail="Run not found")
+        events = load_run_events(run_dir)
+        for ev in events:
+            ev["human"] = format_event_human(ev)
+        return events
+
+    @app.get("/api/runs/{run_id}/screenshots/{filename}")
+    async def api_screenshot(run_id: str, filename: str, request: Request) -> FileResponse:
+        _resolve_user_context(request, state)
+        file_path = (Path(cfg.logging.runs_dir) / run_id / "screenshots" / filename).resolve()
+        root_path = (Path(cfg.logging.runs_dir) / run_id / "screenshots").resolve()
+        if not str(file_path).startswith(str(root_path)) or not file_path.exists():
+            raise HTTPException(status_code=404, detail="Screenshot not found")
+        return FileResponse(file_path)
+
+    @app.post("/api/run")
+    async def api_start_run(req: RunRequest, request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        if ws.active_thread and ws.active_thread.is_alive():
+            raise HTTPException(status_code=409, detail="An agent task is already running.")
+
+        run_cfg = cfg.model_copy(deep=True)
+        if req.provider:
+            run_cfg.llm.provider = req.provider  # type: ignore[assignment]
+        if req.model:
+            run_cfg.llm.model = req.model
+        if req.mode:
+            run_cfg.agent.mode = req.mode  # type: ignore[assignment]
+
+        safety = SafetyController(agent_cfg=run_cfg.agent, safety_cfg=run_cfg.safety)
+        ws.active_safety = safety
+
+        def _worker() -> None:
+            def _on_event(ev: dict[str, Any]) -> None:
+                if ev.get("type") == "run_finished" and ev.get("run_dir"):
+                    ws.active_run_id = Path(ev["run_dir"]).name
+                ws.broadcast(ev)
+
+            try:
+                from desktop_agent.core.loop import DesktopAgentRunner
+                from desktop_agent.llm.factory import create_llm_client
+                from desktop_agent.logging_utils import RunRecorder
+
+                llm = create_llm_client(run_cfg)
+                recorder = RunRecorder.create(
+                    runs_root=run_cfg.logging.runs_dir,
+                    task=req.task,
+                    save_screenshots=run_cfg.logging.save_screenshots,
+                )
+                ws.active_run_id = recorder.run_dir.name
+                runner = DesktopAgentRunner(
+                    config=run_cfg,
+                    llm=llm,
+                    safety=safety,
+                    recorder=recorder,
+                    on_event=_on_event,
+                    ask_user_callback=ws.ask_user,
+                    job_tracker=state.job_tracker,
+                )
+                runner.run(req.task)
+            except Exception as exc:
+                ws.broadcast({"type": "stopped", "step": 0, "reason": str(exc)})
+
+        t = threading.Thread(target=_worker, daemon=True, name=f"web-agent-{uid}")
+        ws.active_thread = t
+        t.start()
+        return {"ok": True, "status": "started"}
+
+    @app.post("/api/stop")
+    async def api_stop(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        if ws.active_safety:
+            ws.active_safety.trigger_stop("Stopped from dashboard")
+        if ws.job_hunter.is_running:
+            ws.job_hunter.stop()
+        ws.answer_event.set()
+        return {"ok": True}
+
+    @app.get("/api/jobs/profile")
+    async def api_get_job_profile(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        return state.job_tracker.get_user_profile(user_id=uid).model_dump()
+
+    @app.post("/api/jobs/profile")
+    async def api_save_job_profile(profile: JobProfile, request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        existing = state.job_tracker.get_user_profile(user_id=uid)
+        if profile.resume_path:
+            from desktop_agent.jobs.resume import clean_resume_path
+
+            profile.resume_path = str(clean_resume_path(profile.resume_path))
+        if profile.resume_path and (profile.resume_path != existing.resume_path or not profile.resume_text):
+            extracted = extract_resume_text(profile.resume_path)
+            if extracted:
+                profile.resume_text = extracted
+        elif not profile.resume_text and existing.resume_text:
+            profile.resume_text = existing.resume_text
+        state.job_tracker.save_user_profile(profile, user_id=uid)
+        return {"ok": True, "profile": profile.model_dump()}
+
+    @app.post("/api/jobs/resume")
+    async def api_upload_resume(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        resumes_dir = Path("data/resumes") if uid == "default" else (Path("data/resumes") / uid)
+        resumes_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(file.filename or "resume.pdf").name
+        dest = (resumes_dir / safe_name).resolve()
+        dest.write_bytes(await file.read())
+        profile = state.job_tracker.get_user_profile(user_id=uid)
+        profile.resume_path = str(dest)
+        profile.resume_text = extract_resume_text(dest)
+        state.job_tracker.save_user_profile(profile, user_id=uid)
+        return {"ok": True, "resume_path": profile.resume_path, "chars": len(profile.resume_text)}
+
+    @app.get("/api/jobs/tracker")
+    async def api_job_tracker(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        return {
+            "stats": state.job_tracker.get_summary_stats(user_id=uid),
+            "applications": state.job_tracker.list_applications(user_id=uid),
+            "referrals": state.job_tracker.list_referrals(user_id=uid),
+            "hr_contacts": state.job_tracker.list_hr_contacts(user_id=uid),
+            "hunter": ws.job_hunter.status_dict(),
+        }
+
+    @app.get("/api/jobs/export.csv")
+    async def api_jobs_csv(request: Request) -> PlainTextResponse:
+        uid, _ = _resolve_user_context(request, state)
+        return PlainTextResponse(
+            content=state.job_tracker.export_csv(user_id=uid),
+            media_type="text/csv",
+            headers={"Content-Disposition": "attachment; filename=applied_jobs_referrals.csv"},
+        )
+
+    @app.post("/api/jobs/start")
+    async def api_jobs_start(req: JobStartRequest, request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        if ws.active_thread and ws.active_thread.is_alive():
+            raise HTTPException(status_code=409, detail="Another desktop task is currently running.")
+        if ws.job_hunter.is_running:
+            raise HTTPException(status_code=409, detail="Job Hunter is already running.")
+        profile = state.job_tracker.get_user_profile(user_id=uid)
+        if profile.resume_path and not profile.resume_text:
+            profile.resume_text = extract_resume_text(profile.resume_path)
+            state.job_tracker.save_user_profile(profile, user_id=uid)
+        ws.job_hunter.start(profile, full_day=req.full_day)
+        return {"ok": True, "hunter": ws.job_hunter.status_dict()}
+
+    @app.post("/api/jobs/stop")
+    async def api_jobs_stop(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        ws.job_hunter.stop()
+        ws.answer_event.set()
+        return {"ok": True}
+
+    @app.post("/api/jobs/browser/start")
+    async def api_remote_browser_start(req: BrowserStartRequest, request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        ws.remote_login.start(req.platform)
+        return {"ok": True, "platform": req.platform}
+
+    @app.get("/api/jobs/browser/frame")
+    async def api_remote_browser_frame(request: Request) -> Response:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        frame = ws.remote_login.latest_frame
+        if not frame:
+            return Response(status_code=204)
+        return Response(
+            content=frame,
+            media_type="image/jpeg",
+            headers={"X-Browser-URL": ws.remote_login.current_url or ""},
+        )
+
+    @app.post("/api/jobs/browser/click")
+    async def api_remote_browser_click(req: BrowserClickRequest, request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        state.for_user(uid).remote_login.send_click(req.x, req.y)
+        return {"ok": True}
+
+    @app.post("/api/jobs/browser/type")
+    async def api_remote_browser_type(req: BrowserTypeRequest, request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        state.for_user(uid).remote_login.send_text(req.text)
+        return {"ok": True}
+
+    @app.post("/api/jobs/browser/key")
+    async def api_remote_browser_key(req: BrowserKeyRequest, request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        state.for_user(uid).remote_login.send_key(req.key)
+        return {"ok": True}
+
+    @app.post("/api/jobs/browser/stop")
+    async def api_remote_browser_stop(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        state.for_user(uid).remote_login.stop()
+        return {"ok": True}
+
+    @app.post("/api/answer")
+    async def api_answer(req: AnswerRequest, request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        ws.answer_value = req.answer
+        ws.answer_event.set()
+        ws.broadcast({"type": "user_answered", "step": 0, "answer": req.answer})
+        return {"ok": True}
+
+    @app.post("/api/pause")
+    async def api_pause(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        paused = False
+        if ws.active_safety:
+            paused = ws.active_safety.toggle_pause()
+        return {"ok": True, "paused": paused}
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws_conn: WebSocket) -> None:
+        uid = "default"
+        session_tok = ws_conn.cookies.get("agent_session") or ""
+        user = state.job_tracker.get_user_by_session(session_tok) if session_tok else None
+        if user:
+            uid = str(user["id"])
+        else:
+            client_host = ws_conn.client.host if ws_conn.client else None
+            if not _is_loopback_host(client_host) or _multi_user_required():
+                token = ws_conn.query_params.get("token") or ws_conn.cookies.get("agent_token") or ""
+                if not token or not secrets.compare_digest(token, state.pairing_token):
+                    await ws_conn.close(code=1008)
+                    return
+
+        room = state.for_user(uid)
+        await ws_conn.accept()
+        room.clients.add(ws_conn)
+        try:
+            await ws_conn.send_text(
+                json.dumps(
+                    {
+                        "type": "sync",
+                        "status": room.status_label,
+                        "run_id": room.active_run_id,
+                        "pending_question": room.pending_question,
+                        "latest_screenshot": room.latest_screenshot,
+                        "events": room.recent_events[-100:],
+                    },
+                    default=str,
+                )
+            )
+            while True:
+                await ws_conn.receive_text()
+        except WebSocketDisconnect:
+            room.clients.discard(ws_conn)
+
+    return app

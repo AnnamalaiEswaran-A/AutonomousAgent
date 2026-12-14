@@ -1,0 +1,55 @@
+# Autonomous Desktop Agent Configuration
+
+llm:
+  # Supported providers: "gemini", "openai", "ollama", "anthropic"
+  # Note: AI_PROVIDER, AI_BASE_URL, AI_API_KEY, AI_MODEL in .env override these defaults when set.
+  provider: "openai"
+  model: "qwen.qwen3-vl-235b-a22b-instruct"
+  base_url: "https://bedrock-mantle.ap-southeast-2.api.aws/v1"
+  vision: true
+  temperature: 0.1
+  max_tokens: 4096
+
+agent:
+  # "autonomous" = full desktop permissions without confirmation prompts
+  # "supervised" = prompts before destructive shell/file actions
+  mode: "autonomous"
+  max_try: 5
+  action_delay_seconds: 0.35
+  max_visual_history: 3
+  stall_threshold: 3
+  enable_planning: true
+
+perception:
+  # Resize captured screenshots to max_width for fast/cheap VLM inference
+  max_width: 1280
+  jpeg_quality: 82
+  draw_grid: false
+  draw_som_boxes: true
+  include_uia_tree: true
+  max_uia_elements: 60
+  monitor_index: 1
+
+safety:
+  # Global hardware emergency kill-switch (works even when another app is focused)
+  kill_hotkey: "Ctrl+Alt+Shift+X"
+  corner_failsafe: true
+  # Patterns checked only when mode == "supervised"
+  confirm_patterns:
+    - "Remove-Item"
+    - "Format-Volume"
+    - "Clear-Disk"
+    - "Stop-Computer"
+    - "Restart-Computer"
+    - "reg delete"
+    - "del /"
+    - "rmdir /s"
+
+ui:
+  enable_hud: true
+  web_host: "0.0.0.0"
+  web_port: 8765
+
+logging:
+  runs_dir: "runs"
+  save_screenshots: true

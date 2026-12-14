@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "desktop-agent"
+version = "0.1.0"
+description = "Autonomous Windows Desktop Agent with hybrid OS, UI Automation, and Vision control"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mss>=9.0.1",
+    "pillow>=10.3.0",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.1",
+    "python-dotenv>=1.0.1",
+    "rich>=13.7.0",
+    "typer>=0.12.0",
+    "fastapi>=0.111.0",
+    "uvicorn>=0.30.0",
+    "google-genai>=1.0.0",
+    "openai>=1.35.0",
+    "anthropic>=0.30.0",
+    "qrcode>=7.4",
+    "pypdf>=5.0.0",
+    "python-multipart>=0.0.9",
+    "playwright>=1.45.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+desktop-agent = "desktop_agent.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,163 @@
+"""Tests for the FastAPI dashboard, QR pairing, mobile view, and ask_user sync."""
+
+import threading
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from desktop_agent.config import AppConfig
+from desktop_agent.ui.web_server import _verify_http_auth, create_app
+
+
+def test_dashboard_qr_mobile_and_answer_flow(tmp_path):
+    cfg = AppConfig()
+    cfg.logging.runs_dir = str(tmp_path / "runs")
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "Autonomous Desktop Agent" in resp.text
+    assert "<svg" in resp.text
+    assert "/mobile?token=" in resp.text
+
+    qr_resp = client.get("/api/qr")
+    assert qr_resp.status_code == 200
+    qr_data = qr_resp.json()
+    assert qr_data["url"].startswith("http://")
+    assert "<svg" in qr_data["svg"]
+
+    mob_resp = client.get(f"/mobile?token={app.state.dashboard.pairing_token}")
+    assert mob_resp.status_code == 200
+    assert "Desktop Agent Remote" in mob_resp.text
+
+    runs_resp = client.get("/api/runs")
+    assert runs_resp.status_code == 200
+    assert runs_resp.json() == []
+
+    # Test blocking ask_user unblocked by /api/answer
+    answers = []
+    t = threading.Thread(target=lambda: answers.append(app.state.dashboard.ask_user("Where is file X?")))
+    t.start()
+    while app.state.dashboard.pending_question is None:
+        pass
+    ans_resp = client.post("/api/answer", json={"answer": "D:\\docs"})
+    assert ans_resp.status_code == 200
+    t.join(timeout=2.0)
+    assert answers == ["D:\\docs"]
+
+
+def test_non_loopback_requires_valid_pairing_token(tmp_path):
+    cfg = AppConfig()
+    cfg.logging.runs_dir = str(tmp_path / "runs")
+    app = create_app(cfg)
+    state = app.state.dashboard
+
+    class _FakeClient:
+        host = "192.168.1.42"
+
+    class _FakeReq:
+        client = _FakeClient()
+        query_params = {}
+        headers = {}
+        cookies = {}
+
+    with pytest.raises(HTTPException) as exc:
+        _verify_http_auth(_FakeReq(), state)  # type: ignore[arg-type]
+    assert exc.value.status_code == 401
+
+    _FakeReq.query_params = {"token": state.pairing_token}
+    _verify_http_auth(_FakeReq(), state)  # type: ignore[arg-type]
+
+
+def test_multi_user_auth_and_data_isolation(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MULTI_USER_REQUIRED", "true")
+
+    cfg = AppConfig()
+    cfg.logging.runs_dir = str(tmp_path / "runs")
+    app = create_app(cfg)
+
+    client_anon = TestClient(app)
+    assert client_anon.get("/login").status_code == 200
+    assert client_anon.get("/", follow_redirects=False).status_code == 302
+    assert client_anon.get("/api/jobs/tracker").status_code == 401
+
+    # User A registers, saves profile, and records an application
+    client_a = TestClient(app)
+    reg_a = client_a.post(
+        "/api/auth/register",
+        json={"email": "alice@example.com", "password": "password123", "name": "Alice"},
+    )
+    assert reg_a.status_code == 200
+    uid_a = reg_a.json()["user"]["id"]
+    client_a.post("/api/jobs/profile", json={"keywords": "Python, FastAPI", "experience_years": "3"})
+    app.state.dashboard.job_tracker.record_application(
+        platform="linkedin",
+        company="AlphaTech",
+        job_title="Python Engineer",
+        hr_email="hr@alphatech.io",
+        user_id=uid_a,
+    )
+
+    # User B registers, has empty tracker & separate profile
+    client_b = TestClient(app)
+    reg_b = client_b.post(
+        "/api/auth/register",
+        json={"email": "bob@example.com", "password": "secret999", "name": "Bob"},
+    )
+    assert reg_b.status_code == 200
+    uid_b = reg_b.json()["user"]["id"]
+    assert uid_a != uid_b
+
+    assert client_a.get("/api/jobs/profile").json()["keywords"] == "Python, FastAPI"
+    assert client_b.get("/api/jobs/profile").json()["keywords"] == ".NET, C#, SQL, React, Vue.js"
+    assert client_a.get("/api/jobs/tracker").json()["stats"]["total_applied"] == 1
+    assert client_b.get("/api/jobs/tracker").json()["stats"]["total_applied"] == 0
+
+    # Logout invalidates session, login restores it
+    client_a.post("/api/auth/logout")
+    assert client_a.get("/api/jobs/tracker").status_code == 401
+    login_a = client_a.post("/api/auth/login", json={"email": "alice@example.com", "password": "password123"})
+    assert login_a.status_code == 200
+    assert client_a.get("/api/jobs/tracker").json()["stats"]["total_applied"] == 1
+
+
+def test_remote_browser_login_endpoints_per_user(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MULTI_USER_REQUIRED", "true")
+
+    cfg = AppConfig()
+    cfg.logging.runs_dir = str(tmp_path / "runs")
+    app = create_app(cfg)
+    client = TestClient(app)
+    reg = client.post("/api/auth/register", json={"email": "m@example.com", "password": "pass123"})
+    uid = reg.json()["user"]["id"]
+
+    ws = app.state.dashboard.for_user(uid)
+    calls = []
+    ws.remote_login.start = lambda p="linkedin": calls.append(("start", p)) or True  # type: ignore[method-assign]
+    ws.remote_login.send_click = lambda x, y: calls.append(("click", x, y))  # type: ignore[method-assign]
+    ws.remote_login.send_text = lambda t: calls.append(("type", t))  # type: ignore[method-assign]
+    ws.remote_login.send_key = lambda k: calls.append(("key", k))  # type: ignore[method-assign]
+    ws.remote_login.stop = lambda: calls.append(("stop",))  # type: ignore[method-assign]
+    ws.remote_login.latest_frame = b"jpg-bytes"
+    ws.remote_login.current_url = "https://www.linkedin.com/login"
+
+    assert client.post("/api/jobs/browser/start", json={"platform": "linkedin"}).status_code == 200
+    frame = client.get("/api/jobs/browser/frame")
+    assert frame.status_code == 200
+    assert frame.content == b"jpg-bytes"
+    assert client.post("/api/jobs/browser/click", json={"x": 400, "y": 250}).status_code == 200
+    assert client.post("/api/jobs/browser/type", json={"text": "m@example.com"}).status_code == 200
+    assert client.post("/api/jobs/browser/key", json={"key": "Enter"}).status_code == 200
+    assert client.post("/api/jobs/browser/stop").status_code == 200
+
+    assert calls == [
+        ("start", "linkedin"),
+        ("click", 400, 250),
+        ("type", "m@example.com"),
+        ("key", "Enter"),
+        ("stop",),
+    ]

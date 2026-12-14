@@ -1,0 +1,898 @@
+"""Tests for the Job Hunter tracker DB, tools, prompts, and dashboard endpoints."""
+
+from fastapi.testclient import TestClient
+
+from desktop_agent.actions.registry import ToolExecutionContext, execute_tool
+from desktop_agent.config import AppConfig
+from desktop_agent.jobs.prompts import build_job_hunt_task
+from desktop_agent.jobs.tracker import JobProfile, JobTrackerDB
+from desktop_agent.ui.web_server import create_app
+
+
+def test_job_tracker_db_and_referral_counts(tmp_path):
+    db = JobTrackerDB(tmp_path / "tracker.db")
+    assert db.has_applied("Acme Corp", ".NET Developer") is False
+
+    app_id = db.record_application(
+        platform="linkedin",
+        company="Acme Corp",
+        job_title=".NET Developer",
+        job_url="https://www.linkedin.com/jobs/view/12345",
+    )
+    assert app_id > 0
+    assert db.has_applied(company="Acme Corp", job_title=".NET Developer") is True
+    assert db.has_applied(job_url="https://www.linkedin.com/jobs/view/12345") is True
+
+    db.record_referral("Acme Corp", "Alice HR", "HR / Recruiter", ".NET Developer")
+    db.record_referral("Acme Corp", "Bob CEO", "Founder / CEO", ".NET Developer")
+    db.record_referral("Acme Corp", "Carol Dev", "Same Role Employee", ".NET Developer")
+
+    apps = db.list_applications()
+    assert len(apps) == 1
+    assert apps[0]["company"] == "Acme Corp"
+    assert apps[0]["referral_count"] == 3
+    assert apps[0]["referral_breakdown"] == {
+        "HR / Recruiter": 1,
+        "Founder / CEO": 1,
+        "Same Role Employee": 1,
+    }
+
+    stats = db.get_summary_stats()
+    assert stats["total_applied"] == 1
+    assert stats["total_referrals"] == 3
+    assert stats["companies_count"] == 1
+
+    csv_text = db.export_csv()
+    assert "Acme Corp" in csv_text
+    assert "3" in csv_text
+
+
+def test_job_tools_via_registry(tmp_path):
+    db = JobTrackerDB(tmp_path / "tools.db")
+    ctx = ToolExecutionContext(job_tracker=db)
+
+    chk1 = execute_tool("check_already_applied", {"company": "Contoso", "job_title": "SDE"}, ctx)
+    assert chk1 == {"ok": True, "already_applied": False}
+
+    rec = execute_tool(
+        "record_job_application",
+        {"platform": "naukri", "company": "Contoso", "job_title": "SDE", "job_url": "https://naukri.com/job/9"},
+        ctx,
+    )
+    assert rec["ok"] is True
+
+    chk2 = execute_tool("check_already_applied", {"company": "Contoso", "job_title": "SDE"}, ctx)
+    assert chk2 == {"ok": True, "already_applied": True}
+
+    ref = execute_tool(
+        "record_referral_sent",
+        {"company": "Contoso", "person_name": "Rajesh", "role_category": "Founder / CEO", "job_title": "SDE"},
+        ctx,
+    )
+    assert ref["ok"] is True
+
+
+def test_build_job_hunt_task_includes_resume_and_platforms():
+    profile = JobProfile(
+        resume_path="C:\\Downloads\\Resume.pdf",
+        resume_text="2 years experience in .NET Core, C#, React, Vue.js",
+        keywords=".NET, C#",
+        platforms=["linkedin", "naukri"],
+    )
+    prompt = build_job_hunt_task(profile)
+    assert "f_AL=true" in prompt
+    assert "naukri.com" in prompt
+    assert "2 years experience in .NET Core" in prompt
+    assert "HR / Recruiter" in prompt
+
+
+def test_job_hunter_web_endpoints(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = AppConfig()
+    cfg.logging.runs_dir = str(tmp_path / "runs")
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    home = client.get("/")
+    assert home.status_code == 200
+    assert "Job Hunter (LinkedIn & Naukri)" in home.text
+
+    save_res = client.post(
+        "/api/jobs/profile",
+        json={
+            "keywords": ".NET, C#, SQL",
+            "experience_years": "2",
+            "expected_ctc": "12",
+            "notice_period_days": "30",
+            "platforms": ["linkedin", "naukri"],
+        },
+    )
+    assert save_res.status_code == 200
+
+    tracker_res = client.get("/api/jobs/tracker")
+    assert tracker_res.status_code == 200
+    assert tracker_res.json()["stats"]["total_applied"] == 0
+
+    csv_res = client.get("/api/jobs/export.csv")
+    assert csv_res.status_code == 200
+    assert "Referrals Sent" in csv_res.text
+
+
+def test_clean_resume_path_and_playwright_qa(tmp_path):
+    import threading
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.jobs.resume import clean_resume_path
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    assert str(clean_resume_path('"C:\\Users\\acer\\Downloads\\Annamalai Resume.pdf"')).endswith("Annamalai Resume.pdf")
+
+    class _MockFormLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(
+                text='{"answers":{"inp_0":{"status":"ok","value":"2"}},"questions_for_user":[{"field_id":"inp_1","question":"Expected monthly USD?"}]}',
+                tool_calls=[],
+            )
+
+    db = JobTrackerDB(tmp_path / "qa.db")
+    rec = RunRecorder.create(tmp_path / "runs", "QA test")
+    asked = []
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(experience_years="2", auto_fill_all=False),
+        tracker=db,
+        llm=_MockFormLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda q: asked.append(q) or "2500",
+        profile_dir=tmp_path / "pw",
+    )
+    fields = [
+        {"id": "inp_0", "kind": "number", "label": "Years of .NET experience", "value": "", "options": []},
+        {"id": "inp_1", "kind": "text", "label": "Expected monthly USD", "value": "", "options": []},
+    ]
+    ans = hunter._resolve_field_answers(fields)
+    assert ans == {"inp_0": "2", "inp_1": "2500"}
+    assert len(asked) == 1
+
+    # Second time asking same question reuses qa_cache without prompting user again
+    ans2 = hunter._resolve_field_answers([fields[1]])
+    assert ans2 == {"inp_1": "2500"}
+    assert len(asked) == 1
+
+    # With auto_fill_all=True (default), never prompts user for screening questions
+    asked_auto = []
+    hunter_auto = PlaywrightJobHunter(
+        profile=JobProfile(experience_years="2", auto_fill_all=True),
+        tracker=db,
+        llm=_MockFormLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda q: asked_auto.append(q) or "x",
+        profile_dir=tmp_path / "pw_auto",
+    )
+    ans_auto = hunter_auto._resolve_field_answers(fields)
+    assert ans_auto == {"inp_0": "2"}
+    assert asked_auto == []
+
+
+def test_naukri_chatbot_handles_questions_and_completes(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _ChatLLM(BaseLLMClient):
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, system_prompt, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(text='{"action":"ask_user","question":"What is your current CTC?"}')
+            return LLMResponse(text='{"action":"done"}')
+
+    fake_page = MagicMock()
+    fake_page.inner_text.return_value = "Please answer the below questions"
+    fake_page.evaluate.return_value = {"text": "What is your current CTC?", "chips": [], "inputs": [{"idx": 0}]}
+    fake_page.locator.return_value.first.count.return_value = 1
+
+    db = JobTrackerDB(tmp_path / "naukri.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Naukri chat")
+    asked = []
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(),
+        tracker=db,
+        llm=_ChatLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda q: asked.append(q) or "9 LPA",
+        profile_dir=tmp_path / "pw2",
+    )
+    assert hunter._handle_naukri_chatbot(fake_page, ".NET Dev", "Webashlar") is True
+    assert asked == ["What is your current CTC?"]
+
+
+def test_send_linkedin_referrals_uses_scoped_modal_and_handles_weekly_limit(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="{}")
+
+    db = JobTrackerDB(tmp_path / "refs.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Referral test")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(enable_referrals=True, referrals_per_company=2, referral_targets=["HR / Recruiter"]),
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_ref",
+    )
+
+    fake_page = MagicMock()
+    fake_page.url = "https://www.linkedin.com/company/acme/people/?keywords=HR"
+
+    connect_btn = MagicMock()
+    connect_btn.is_visible.return_value = True
+    connect_btn.get_attribute.return_value = "Invite Alice Smith to connect"
+
+    connect_locator = MagicMock()
+    connect_locator.count.return_value = 1
+    connect_locator.nth.return_value = connect_btn
+
+    modal = MagicMock()
+    modal.inner_text.return_value = "Add a note to your invitation?"
+    modal.locator.return_value.count.return_value = 0  # no email input
+
+    note_btn = MagicMock()
+    note_btn.count.return_value = 1
+    note_btn.is_visible.return_value = True
+    note_btn.is_enabled.return_value = True
+
+    textarea = MagicMock()
+    textarea.count.return_value = 1
+
+    send_btn = MagicMock()
+    send_btn.count.return_value = 1
+    send_btn.is_enabled.return_value = True
+
+    def modal_sublocator(selector):
+        sub = MagicMock()
+        if "Add a note" in selector:
+            sub.first = note_btn
+        elif "textarea" in selector:
+            sub.first = textarea
+        elif "Send invitation" in selector:
+            sub.first = send_btn
+        else:
+            sub.count.return_value = 0
+        return sub
+
+    modal.locator.side_effect = modal_sublocator
+
+    def page_locator(selector):
+        loc = MagicMock()
+        if "Invite " in selector:
+            return connect_locator
+        if "dialog:visible" in selector:
+            loc.first = modal
+            return loc
+        return loc
+
+    fake_page.locator.side_effect = page_locator
+
+    sent = hunter._send_linkedin_referrals(fake_page, "https://www.linkedin.com/company/acme/", "Acme", ".NET Dev")
+    assert sent == 1
+    refs = db.list_referrals("Acme")
+    assert len(refs) == 1
+    assert refs[0]["person_name"] == "Alice Smith"
+    assert refs[0]["role_category"] == "HR / Recruiter"
+    textarea.fill.assert_called_once()
+    send_btn.click.assert_called_once()
+
+    # Weekly limit short-circuits immediately
+    modal.inner_text.return_value = "You have reached the weekly invitation limit."
+    sent2 = hunter._send_linkedin_referrals(fake_page, "https://www.linkedin.com/company/acme/", "Acme", ".NET Dev")
+    assert sent2 == 0
+
+
+def test_hunt_linkedin_no_referral_or_nameerror_when_easy_apply_not_submitted(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="{}")
+
+    db = JobTrackerDB(tmp_path / "li.db")
+    rec = RunRecorder.create(tmp_path / "runs", "LinkedIn test")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(enable_referrals=True, max_jobs_per_cycle=5),
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_li",
+    )
+
+    referral_calls = []
+    hunter._ensure_linkedin_login = lambda _p: True  # type: ignore[method-assign]
+    hunter._send_linkedin_referrals = lambda *a, **kw: referral_calls.append(a) or 0  # type: ignore[method-assign]
+
+    fake_page = MagicMock()
+    fake_page.url = "https://www.linkedin.com/jobs/search/?keywords=dotnet"
+    fake_page.title.return_value = "Jobs | LinkedIn"
+    fake_page.screenshot.return_value = b"jpg"
+    fake_page.locator.return_value.first.count.return_value = 1
+    fake_page.locator.return_value.first.is_visible.return_value = True
+    # 1st evaluate: job_items (with duplicate jobId to verify dedup), 2nd: pane_txt, 3rd: detail
+    fake_page.evaluate.side_effect = [
+        [
+            {"jobId": "4499", "componentKey": "job-card-component-ref-4499", "title": "DotNet Dev", "company": "DotNet Dev", "href": "https://www.linkedin.com/jobs/view/4499/"},
+            {"jobId": "4499", "componentKey": "job-card-component-ref-4499", "title": "DotNet Dev", "company": "DotNet Dev", "href": "https://www.linkedin.com/jobs/view/4499/"},
+        ],
+        "DotNet Dev",
+        {"title": "DotNet Dev", "company": "", "compHref": "", "pageTitle": "DotNet Dev | Quick Placements | LinkedIn"},
+    ]
+
+    # Easy Apply modal never opens -> wait_for_selector raises on modal_wait_sel
+    def wait_for_selector_side_effect(sel, **_kw):
+        if "Submit application" in sel:
+            raise TimeoutError("modal did not open")
+        return None
+
+    fake_page.wait_for_selector.side_effect = wait_for_selector_side_effect
+
+    logs = []
+    hunter._log = lambda msg, **_kw: logs.append(msg)  # type: ignore[method-assign]
+
+    applied = hunter._hunt_linkedin(fake_page, 0)
+    assert applied == 0
+    assert referral_calls == []
+    assert any("Easy Apply modal did not open for DotNet Dev at Quick Placements" in m for m in logs)
+    assert not any("LinkedIn card error" in m for m in logs)
+
+
+def test_extract_hr_emails_and_tracker_persistence(tmp_path):
+    from desktop_agent.jobs.playwright_hunter import extract_hr_emails
+
+    jd = """
+    Hiring .NET Developer! Send resume to careers@acme.in or john.doe@acme.in.
+    Ignore noreply@naukri.com, test@example.com, and icon@2x.png.
+    """
+    emails = extract_hr_emails(jd)
+    assert emails == ["careers@acme.in", "john.doe@acme.in"]
+
+    db = JobTrackerDB(tmp_path / "hr.db")
+    db.record_hr_contact(company="Acme", hr_email="careers@acme.in", job_title=".NET Dev", platform="linkedin")
+    db.record_hr_contact(company="Acme", hr_email="careers@acme.in", job_title=".NET Dev", platform="linkedin")
+    db.record_application(
+        platform="linkedin",
+        company="Acme",
+        job_title=".NET Dev",
+        job_url="https://linkedin.com/jobs/view/99",
+        hr_email="careers@acme.in",
+    )
+    assert db.get_summary_stats()["hr_emails_count"] == 1
+    assert db.list_applications()[0]["hr_email"] == "careers@acme.in"
+    assert "careers@acme.in" in db.export_csv()
+
+
+def test_evaluate_job_match_relevance_and_experience():
+    from desktop_agent.jobs.playwright_hunter import evaluate_job_match
+
+    profile = JobProfile(keywords=".NET, C#, SQL, React, Vue.js", experience_years="2")
+
+    ok1, _ = evaluate_job_match("Full Stack Developer (.NET / C#)", "Requires 1-3 years of experience in .NET and SQL.", profile)
+    assert ok1 is True
+
+    ok2, _ = evaluate_job_match("DotNet Engineer", "10+ years established company. 2+ years in C# required. 4+ years cloud nice to have.", profile)
+    assert ok2 is True
+
+    ok3, reason3 = evaluate_job_match("Talent Acquisition Executive - Entry Level", "Recruiting HR coordination role.", profile)
+    assert ok3 is False
+    assert "Irrelevant" in reason3
+
+    ok4, reason4 = evaluate_job_match("Senior .NET Developer", "Must have 4-6 years of experience in .NET Core.", profile)
+    assert ok4 is False
+    assert "Experience mismatch" in reason4
+
+    ok5, reason5 = evaluate_job_match("Graduate Trainee (.NET)", "0-1 yrs experience.", profile, listed_exp="0-1 Yrs")
+    assert ok5 is False
+    assert "Experience mismatch" in reason5
+
+
+def test_send_linkedin_referrals_falls_back_to_company_people_tab(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="{}")
+
+    db = JobTrackerDB(tmp_path / "refs_fb.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Referral fallback")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(enable_referrals=True, referrals_per_company=2, referral_targets=["HR / Recruiter"]),
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_ref_fb",
+    )
+
+    state = {"url": ""}
+    fake_page = MagicMock()
+
+    def goto_side_effect(url, **_kw):
+        state["url"] = url
+        fake_page.url = url
+
+    fake_page.goto.side_effect = goto_side_effect
+
+    def make_btn(name):
+        b = MagicMock()
+        b.is_visible.return_value = True
+        b.get_attribute.return_value = f"Invite {name} to connect"
+        return b
+
+    empty_loc = MagicMock()
+    empty_loc.count.return_value = 0
+
+    people_btns = [make_btn("Bob Dev"), make_btn("Carol QA")]
+    people_loc = MagicMock()
+    people_loc.count.return_value = 2
+    people_loc.nth.side_effect = lambda idx: people_btns[idx]
+
+    modal = MagicMock()
+    modal.inner_text.return_value = "Add a note?"
+    modal.locator.return_value.count.return_value = 0
+    note_btn = MagicMock(is_visible=MagicMock(return_value=True), is_enabled=MagicMock(return_value=True))
+    note_btn.count.return_value = 1
+    textarea = MagicMock()
+    textarea.count.return_value = 1
+    send_btn = MagicMock(is_enabled=MagicMock(return_value=True))
+    send_btn.count.return_value = 1
+
+    def modal_sub(sel):
+        sub = MagicMock()
+        if "Add a note" in sel:
+            sub.first = note_btn
+        elif "textarea" in sel:
+            sub.first = textarea
+        elif "Send invitation" in sel:
+            sub.first = send_btn
+        else:
+            sub.count.return_value = 0
+        return sub
+
+    modal.locator.side_effect = modal_sub
+
+    def page_loc(sel):
+        if "Invite " in sel:
+            # Keyword search returns 0, but /people/ (no keywords) returns 2 employees
+            if state["url"].endswith("/people/"):
+                return people_loc
+            return empty_loc
+        loc = MagicMock()
+        if "dialog:visible" in sel:
+            loc.first = modal
+        return loc
+
+    fake_page.locator.side_effect = page_loc
+
+    sent = hunter._send_linkedin_referrals(fake_page, "https://www.linkedin.com/company/acme/", "Acme", ".NET Dev")
+    assert sent == 2
+    refs = db.list_referrals("Acme")
+    assert len(refs) == 2
+    assert {r["person_name"] for r in refs} == {"Bob Dev", "Carol QA"}
+    assert all(r["role_category"] == "Company Employee" for r in refs)
+
+
+def test_hunt_linkedin_skips_experience_mismatch_and_saves_hr_email(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="{}")
+
+    db = JobTrackerDB(tmp_path / "li_exp.db")
+    rec = RunRecorder.create(tmp_path / "runs", "LinkedIn exp filter")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(keywords=".NET, C#", experience_years="2", max_jobs_per_cycle=5),
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_li_exp",
+    )
+    hunter._ensure_linkedin_login = lambda _p: True  # type: ignore[method-assign]
+
+    fake_page = MagicMock()
+    fake_page.url = "https://www.linkedin.com/jobs/search/?keywords=dotnet"
+    fake_page.title.return_value = "Jobs | LinkedIn"
+    fake_page.screenshot.return_value = b"jpg"
+    fake_page.locator.return_value.first.count.return_value = 1
+    fake_page.locator.return_value.first.is_visible.return_value = True
+    fake_page.evaluate.side_effect = [
+        [{"jobId": "777", "componentKey": "job-card-component-ref-777", "title": "Senior .NET Lead", "company": "Acme", "href": "https://www.linkedin.com/jobs/view/777/"}],
+        "Senior .NET Lead",
+        {
+            "title": "Senior .NET Lead",
+            "company": "Acme",
+            "compHref": "https://www.linkedin.com/company/acme/",
+            "pageTitle": "Senior .NET Lead | Acme | LinkedIn",
+            "jdText": "Must have 5-8 years of .NET Core experience. Contact hr@acme.com.",
+        },
+    ]
+
+    logs = []
+    hunter._log = lambda msg, **_kw: logs.append(msg)  # type: ignore[method-assign]
+
+    applied = hunter._hunt_linkedin(fake_page, 0)
+    assert applied == 0
+    assert any("Skipped job (Experience mismatch" in m for m in logs)
+    assert db.list_hr_contacts()[0]["hr_email"] == "hr@acme.com"
+
+
+def test_score_job_with_ai_uses_resume_and_handles_secondary_years():
+    from desktop_agent.jobs.playwright_hunter import evaluate_job_match, score_job_with_ai
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+
+    class _ScoreLLM(BaseLLMClient):
+        def __init__(self, payload: str):
+            self.payload = payload
+
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text=self.payload)
+
+    profile = JobProfile(
+        keywords=".NET, C#",
+        experience_years="2",
+        min_match_score=50,
+        resume_text="2 years experience in .NET Core, C#, TypeScript, React, REST API, SQL Server.",
+    )
+
+    jd_react = "Looking for a TypeScript & React Developer with REST API experience for 1-3 years to build modern UIs."
+    res_good = score_job_with_ai(
+        _ScoreLLM('{"match_score": 82, "experience_match": true, "required_experience": "1-3 yrs", "matched_skills": ["TypeScript", "React", "REST API"], "reason": "Strong frontend match with resume"}'),
+        "Frontend Engineer",
+        "Contoso",
+        jd_react,
+        profile,
+    )
+    assert res_good["ok"] is True
+    assert res_good["score"] == 82
+    assert "82/100" in res_good["reason"]
+
+    res_low = score_job_with_ai(
+        _ScoreLLM('{"match_score": 25, "experience_match": true, "required_experience": "2 yrs", "matched_skills": [], "reason": "Unrelated SAP role"}'),
+        "SAP Consultant",
+        "BigCo",
+        jd_react,
+        profile,
+    )
+    assert res_low["ok"] is False
+    assert "25/100" in res_low["reason"]
+
+    # Deterministic fallback: secondary 5+ yrs lead clause shouldn't override primary 2+ yrs requirement,
+    # and resume skills (TypeScript/React) match even though keywords only say ".NET, C#"
+    ok_fb, _ = evaluate_job_match(
+        "Full Stack Developer",
+        "2+ years in TypeScript and React required (5+ years lead experience is a bonus).",
+        profile,
+    )
+    assert ok_fb is True
+
+
+def test_send_linkedin_referrals_never_uses_global_people_search(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="{}")
+
+    db = JobTrackerDB(tmp_path / "refs_strict.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Strict company tab")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(enable_referrals=True, referrals_per_company=3, referral_targets=["HR / Recruiter"]),
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_ref_strict",
+    )
+
+    visited: list[str] = []
+    fake_page = MagicMock()
+    fake_page.goto.side_effect = lambda url, **_kw: visited.append(url)
+    fake_page.locator.return_value.count.return_value = 0
+
+    sent = hunter._send_linkedin_referrals(fake_page, "https://www.linkedin.com/company/acme/jobs/", "Acme", ".NET Dev")
+    assert sent == 0
+    assert visited == [
+        "https://www.linkedin.com/company/acme/people/?keywords=HR+Recruiter+Talent",
+        "https://www.linkedin.com/company/acme/people/",
+    ]
+    assert all("/search/results/people/" not in u for u in visited)
+
+    visited.clear()
+    fake_page.evaluate.return_value = []
+    sent_no_comp = hunter._send_linkedin_referrals(fake_page, "", "UnknownStartup", ".NET Dev")
+    assert sent_no_comp == 0
+    assert visited == ["https://www.linkedin.com/search/results/companies/?keywords=UnknownStartup"]
+    assert all("/search/results/people/" not in u for u in visited)
+
+
+def test_extract_modal_fields_root_selector_is_valid_css():
+    from pathlib import Path
+
+    src = Path("src/desktop_agent/jobs/playwright_hunter.py").read_text(encoding="utf-8")
+    assert 'page.evaluate(_EXTRACT_MODAL_FIELDS_JS, "dialog[open], div.jobs-easy-apply-modal, div[role=\'dialog\']")' in src
+    assert "page.evaluate(_EXTRACT_MODAL_FIELDS_JS, modal_sel)" not in src
+
+
+def test_ai_recovery_receives_context_and_executes_actions(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    captured: list[dict] = []
+
+    class _RecoveryLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            captured.append({"text": messages[0].text, "image_bytes": messages[0].image_bytes})
+            return LLMResponse(
+                text='{"analysis": "Notice period field needs filling before Next", "status": "recover", "actions": [{"type": "fill_by_label", "label": "Notice period", "value": "30"}, {"type": "click_text", "text": "Next"}]}'
+            )
+
+    db = JobTrackerDB(tmp_path / "rec.db")
+    rec = RunRecorder.create(tmp_path / "runs", "AI Recovery test")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(notice_period_days="30", experience_years="2"),
+        tracker=db,
+        llm=_RecoveryLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_rec",
+    )
+
+    fake_page = MagicMock()
+    fake_page.screenshot.return_value = b"jpeg-screen"
+    fake_page.evaluate.return_value = {
+        "url": "https://www.linkedin.com/jobs/view/999/",
+        "title": "DotNet Developer",
+        "errors": ["Please enter a valid number"],
+        "buttons": [{"text": "Next", "aria": "Continue", "disabled": False, "x": 700, "y": 600}],
+        "inputs": [{"tag": "input", "type": "text", "label": "Notice period", "value": "", "checked": False, "x": 500, "y": 400}],
+        "viewText": "Notice period required",
+    }
+
+    label_loc = MagicMock()
+    label_loc.count.return_value = 1
+    fake_page.get_by_label.return_value.first = label_loc
+
+    btn_loc = MagicMock()
+    btn_loc.count.return_value = 1
+    fake_page.locator.return_value.first.count.return_value = 1
+    fake_page.locator.return_value.first.locator.return_value.filter.return_value.first = btn_loc
+
+    res = hunter._ask_ai_recovery_action(
+        fake_page,
+        "LinkedIn Easy Apply step 2",
+        "DotNet Developer",
+        "Acme",
+        "Validation error on Notice period",
+        fields=[{"id": "inp_0", "label": "Notice period", "value": ""}],
+    )
+    assert res["status"] == "recover"
+    assert res["executed"] == 2
+    assert captured[0]["image_bytes"] == b"jpeg-screen"
+    assert "Please enter a valid number" in captured[0]["text"]
+    assert "Validation error on Notice period" in captured[0]["text"]
+    label_loc.fill.assert_called_once_with("30", timeout=3000)
+    btn_loc.click.assert_called_once_with(timeout=3500)
+
+
+def test_resolve_month_year_selects_and_fieldset_nth_and_maxlen(tmp_path):
+    import json
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    asked_ids = []
+
+    class _FieldLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            asked_ids.append(messages[0].text)
+            return LLMResponse(
+                text=json.dumps({
+                    "answers": {
+                        "sel_0": {"status": "ok", "value": "October"},
+                        "inp_0": {"status": "ok", "value": "A" * 500},
+                        "fs_1": {"status": "ok", "value": "Yes"},
+                    },
+                    "questions_for_user": [],
+                })
+            )
+
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(),
+        tracker=JobTrackerDB(tmp_path / "f.db"),
+        llm=_FieldLLM(),
+        recorder=RunRecorder.create(tmp_path / "runs", "Field test"),
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_f",
+    )
+
+    fields = [
+        {"id": "sel_0", "kind": "select", "label": "From Month", "options": ["Month", "October"], "value": "Month", "elId": "m"},
+        {"id": "inp_0", "kind": "textarea", "label": "Cover note", "options": [], "value": "X" * 450, "elId": "c", "maxLen": 400},
+        {"id": "fs_1", "kind": "radio", "label": "Open to Bengaluru?", "options": ["Yes", "No"], "value": ""},
+    ]
+    answers = hunter._resolve_field_answers(fields)
+    assert answers["sel_0"] == "October"
+    assert answers["fs_1"] == "Yes"
+    assert "sel_0" in asked_ids[0] and "inp_0" in asked_ids[0]
+
+    fake_page = MagicMock()
+    modal = MagicMock()
+    modal.count.return_value = 1
+    fake_page.locator.return_value.first = modal
+    fs_loc = MagicMock()
+    lbl_loc = MagicMock()
+    lbl_loc.count.return_value = 1
+    fs_loc.locator.return_value.first = lbl_loc
+    modal.locator.return_value.nth.return_value = fs_loc
+
+    hunter._fill_modal_fields(fake_page, "dialog[open]", fields, answers)
+    # Cover note filled at most 400 chars
+    fill_call = [c for c in modal.locator.return_value.fill.call_args_list]
+    assert len(fill_call) == 1
+    assert len(fill_call[0].args[0]) <= 400
+    # Radio used modal.locator("fieldset").nth(1)
+    modal.locator.assert_any_call("fieldset")
+    modal.locator.return_value.nth.assert_any_call(1)
+
+
+def test_check_control_handles_intercepted_consent_checkbox(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="{}")
+
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(),
+        tracker=JobTrackerDB(tmp_path / "chk.db"),
+        llm=_DummyLLM(),
+        recorder=RunRecorder.create(tmp_path / "runs", "Checkbox fallback"),
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_chk",
+    )
+
+    fake_page = MagicMock()
+    scope = MagicMock()
+    chk_loc = MagicMock()
+    chk_loc.count.return_value = 1
+    chk_loc.check.side_effect = RuntimeError("intercepts pointer events")
+
+    lbl_loc = MagicMock()
+    lbl_loc.count.return_value = 1
+    lbl_loc.click.side_effect = RuntimeError("click intercepted too")
+    lbl_loc.bounding_box.return_value = {"x": 240.0, "y": 310.0, "width": 80.0, "height": 20.0}
+
+    scope.locator.return_value.nth.return_value = chk_loc
+    scope.locator.return_value.filter.return_value.first = lbl_loc
+
+    assert hunter._check_control(fake_page, scope, el_id="", label="I consent", fallback_idx=0) is True
+    fake_page.mouse.click.assert_called_once_with(258.0, 320.0)
+
+
+def test_naukri_experience_filter_url_and_slider_fallback(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="{}")
+
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(keywords=".net developer", experience_years="2", platforms=["naukri"]),
+        tracker=JobTrackerDB(tmp_path / "nk_exp.db"),
+        llm=_DummyLLM(),
+        recorder=RunRecorder.create(tmp_path / "runs", "Naukri exp filter"),
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_nk_exp",
+    )
+
+    fake_page = MagicMock()
+    visited = []
+    fake_page.goto.side_effect = lambda url, **_kw: visited.append(url)
+    fake_page.title.return_value = "Naukri"
+    fake_page.screenshot.return_value = b"jpg"
+    fake_page.evaluate.return_value = []  # no listings
+
+    login_loc = MagicMock()
+    login_loc.count.return_value = 0
+    handle_loc = MagicMock()
+    handle_loc.count.return_value = 1
+    handle_loc.inner_text.return_value = "Any"  # not yet at "2" -> trigger slider click
+    rail_loc = MagicMock()
+    rail_loc.count.return_value = 1
+    rail_loc.bounding_box.return_value = {"x": 100.0, "y": 425.0, "width": 300.0, "height": 4.0}
+
+    def page_loc(sel):
+        loc = MagicMock()
+        if "login_Layer" in sel:
+            loc.first = login_loc
+        elif "handle" in sel:
+            loc.first = handle_loc
+        elif "rc-slider" in sel:
+            loc.first = rail_loc
+        return loc
+
+    fake_page.locator.side_effect = page_loc
+
+    hunter._hunt_naukri(fake_page, 0)
+    assert visited[0] == "https://www.naukri.com/net-developer-jobs?experience=2&jobAge=1"
+    # Clicking at 2/30 * 300 = 20px past x=100 -> (120.0, 427.0)
+    fake_page.mouse.click.assert_called_once_with(120.0, 427.0)
+
+    # When slider handle already equals "2", no extra slider click
+    fake_page.mouse.click.reset_mock()
+    handle_loc.inner_text.return_value = "2"
+    hunter._apply_naukri_experience_slider(fake_page, 2)
+    fake_page.mouse.click.assert_not_called()
