@@ -10,9 +10,12 @@ WORKDIR /app
 COPY pyproject.toml README.md config.yaml ./
 COPY src ./src
 
-RUN pip install --no-cache-dir --upgrade pip \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 ca-certificates \
+    && pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -e . \
-    && playwright install --with-deps chromium
+    && playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /app/data /app/runs
 
