@@ -161,3 +161,50 @@ def test_remote_browser_login_endpoints_per_user(tmp_path, monkeypatch):
         ("key", "Enter"),
         ("stop",),
     ]
+
+
+def test_job_hunter_live_frame_and_browser_lock_guards(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MULTI_USER_REQUIRED", "true")
+
+    cfg = AppConfig()
+    cfg.logging.runs_dir = str(tmp_path / "runs")
+    app = create_app(cfg)
+    client = TestClient(app)
+    reg = client.post("/api/auth/register", json={"email": "tab@example.com", "password": "pass123"})
+    uid = reg.json()["user"]["id"]
+
+    ws = app.state.dashboard.for_user(uid)
+
+    # Desktop page has Job Hunter live browser tab preview & remote status indicator
+    dash_html = client.get("/").text
+    assert "hunterScreenPreview" in dash_html
+    assert "remoteBrowserStatus" in dash_html
+
+    # live_frame updates latest_screenshot/latest_browser_url without flooding recent_events
+    ws.broadcast({"type": "hunter_cycle_started", "step": 0, "cycle": 1, "run_id": "run_xyz"})
+    before_count = len(ws.recent_events)
+    ws.broadcast(
+        {
+            "type": "live_frame",
+            "screenshot": "screenshots/live_pw.jpg",
+            "url": "https://www.linkedin.com/jobs/view/123/",
+            "title": "Software Engineer",
+        }
+    )
+    assert len(ws.recent_events) == before_count
+    assert ws.latest_screenshot == "/api/runs/run_xyz/screenshots/live_pw.jpg"
+    assert ws.latest_browser_url == "https://www.linkedin.com/jobs/view/123/"
+
+    # Guard prevents profile lock collision when Job Hunter is running
+    ws.job_hunter.is_running = True
+    conflict = client.post("/api/jobs/browser/start", json={"platform": "linkedin"})
+    assert conflict.status_code == 409
+
+    # Frame endpoint surfaces last_error cleanly when frame is not yet ready
+    ws.job_hunter.is_running = False
+    ws.remote_login.latest_frame = None
+    ws.remote_login.last_error = "Playwright missing X server"
+    frame_err = client.get("/api/jobs/browser/frame")
+    assert frame_err.status_code == 204
+    assert frame_err.headers.get("X-Browser-Error") == "Playwright missing X server"

@@ -268,9 +268,10 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="stopRemoteBrowser()">Save Session & Close</button>
         </div>
         <div id="remoteBrowserBox" class="remote-box">
-          <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">
+          <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">
             Tap inside the preview to focus fields/buttons, then type below (saved to your private browser session):
           </div>
+          <div id="remoteBrowserStatus" style="font-size:11px;color:var(--accent);margin-bottom:6px;word-break:break-all;">Starting remote browser...</div>
           <img id="remoteBrowserImg" class="remote-frame" alt="Remote Browser Login" onclick="clickRemoteBrowser(event)" />
           <div class="row" style="margin-top:8px;">
             <input id="remoteTypeInput" placeholder="Type email / password / OTP..." style="margin:0;flex:1;" onkeydown="if(event.key==='Enter') sendRemoteType()" />
@@ -321,6 +322,14 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       </section>
 
       <section class="card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <h3 style="margin:0">Live Opened Browser Tab</h3>
+          <span id="hunterBrowserUrl" style="font-size:11px;color:var(--muted);word-break:break-all;">Idle (waiting for browser run)</span>
+        </div>
+        <img id="hunterScreenPreview" class="preview" style="display:none;margin-top:4px;" alt="Live Opened Browser Tab" />
+      </section>
+
+      <section class="card">
         <h3 style="margin-top:0">Job Hunter Live Logs</h3>
         <div id="hunterLog" class="log" style="max-height:240px;"></div>
       </section>
@@ -331,6 +340,8 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     const TOKEN = "__PAIR_TOKEN__";
     const logEl = document.getElementById('liveLog');
     const imgEl = document.getElementById('screenPreview');
+    const hunterImgEl = document.getElementById('hunterScreenPreview');
+    const hunterUrlEl = document.getElementById('hunterBrowserUrl');
     const badgeEl = document.getElementById('statusBadge');
 
     function addLog(text, color = '') {
@@ -357,11 +368,29 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         document.getElementById('askAnswerInput').focus();
       } else if (msg.type === 'user_answered') {
         document.getElementById('askBox').style.display = 'none';
+      } else if (msg.type === 'hunter_cycle_started') {
+        if (hunterUrlEl) hunterUrlEl.textContent = 'Launching browser...';
+      } else if (msg.type === 'live_frame') {
+        if (msg.screenshot && msg.run_id && hunterImgEl) {
+          hunterImgEl.style.display = 'block';
+          hunterImgEl.src = `/api/runs/${msg.run_id}/${msg.screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
+        }
+        if (hunterUrlEl && (msg.url || msg.title)) {
+          hunterUrlEl.textContent = msg.url || msg.title;
+        }
       } else if (msg.type === 'observation') {
         badgeEl.textContent = `Step ${msg.step}`;
         if (msg.screenshot && msg.run_id) {
+          const srcUrl = `/api/runs/${msg.run_id}/${msg.screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
           imgEl.style.display = 'block';
-          imgEl.src = `/api/runs/${msg.run_id}/${msg.screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
+          imgEl.src = srcUrl;
+          if (hunterImgEl) {
+            hunterImgEl.style.display = 'block';
+            hunterImgEl.src = srcUrl;
+          }
+        }
+        if (hunterUrlEl && msg.url) {
+          hunterUrlEl.textContent = msg.url;
         }
       } else if (msg.type === 'stopped') {
         badgeEl.textContent = 'Stopped';
@@ -409,8 +438,16 @@ _DESKTOP_HTML = """<!DOCTYPE html>
             document.getElementById('askBox').style.display = 'block';
           }
           if (msg.latest_screenshot) {
+            const syncSrc = `${msg.latest_screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
             imgEl.style.display = 'block';
-            imgEl.src = `${msg.latest_screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
+            imgEl.src = syncSrc;
+            if (hunterImgEl) {
+              hunterImgEl.style.display = 'block';
+              hunterImgEl.src = syncSrc;
+            }
+          }
+          if (hunterUrlEl && msg.latest_browser_url) {
+            hunterUrlEl.textContent = msg.latest_browser_url;
           }
         } else {
           applyEvent(msg);
@@ -639,6 +676,11 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       });
       if (!res.ok) return alert(await res.text());
       document.getElementById('remoteBrowserBox').style.display = 'block';
+      const st = document.getElementById('remoteBrowserStatus');
+      if (st) {
+        st.style.color = 'var(--accent)';
+        st.textContent = `Launching ${platform} login browser... (takes ~3-5s on first open)`;
+      }
       refreshRemoteFrame();
       if (remoteTimer) clearInterval(remoteTimer);
       remoteTimer = setInterval(refreshRemoteFrame, 1400);
@@ -650,6 +692,16 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       const res = await fetch(`/api/jobs/browser/frame?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`, {
         headers:{'X-Agent-Token': TOKEN}
       });
+      const st = document.getElementById('remoteBrowserStatus');
+      const err = res.headers.get('X-Browser-Error');
+      const url = res.headers.get('X-Browser-URL');
+      if (err && st) {
+        st.style.color = '#fca5a5';
+        st.textContent = `Browser error: ${err}`;
+      } else if (st && url) {
+        st.style.color = 'var(--accent)';
+        st.textContent = `Opened URL: ${url}`;
+      }
       if (res.status === 200) {
         const blob = await res.blob();
         const img = document.getElementById('remoteBrowserImg');
@@ -815,6 +867,11 @@ _MOBILE_HTML = """<!DOCTYPE html>
         showQuestion(msg.question);
       } else if (msg.type === 'user_answered') {
         document.getElementById('askCard').style.display = 'none';
+      } else if (msg.type === 'live_frame') {
+        if (msg.screenshot && msg.run_id) {
+          imgEl.style.display = 'block';
+          imgEl.src = `/api/runs/${msg.run_id}/${msg.screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
+        }
       } else if (msg.type === 'observation') {
         badgeEl.textContent = `Step ${msg.step}`;
         if (msg.screenshot && msg.run_id) {
@@ -1037,6 +1094,7 @@ class UserWorkspace:
         self.recent_events: list[dict[str, Any]] = []
         self.status_label: str = "Idle"
         self.latest_screenshot: Optional[str] = None
+        self.latest_browser_url: Optional[str] = None
         self.profile_dir = (
             Path("data/browser_profile")
             if user_id == "default"
@@ -1074,10 +1132,25 @@ class UserWorkspace:
             event["human"] = format_event_human(event)
 
         etype = event.get("type")
-        if etype == "run_started":
+        if etype == "live_frame":
+            if event.get("screenshot") and event.get("run_id"):
+                self.latest_screenshot = f"/api/runs/{event['run_id']}/{event['screenshot']}"
+            if event.get("url"):
+                self.latest_browser_url = str(event["url"])
+        elif etype == "run_started":
             self.recent_events = [event]
             self.status_label = f"Running ({event.get('model', '')})"
             self.latest_screenshot = None
+            self.latest_browser_url = None
+        elif etype == "hunter_cycle_started":
+            if event.get("run_id"):
+                self.active_run_id = str(event["run_id"])
+            self.latest_screenshot = None
+            self.latest_browser_url = None
+            self.status_label = f"Job Hunter Cycle #{event.get('cycle', 1)}"
+            self.recent_events.append(event)
+            if len(self.recent_events) > 250:
+                self.recent_events = self.recent_events[-250:]
         else:
             self.recent_events.append(event)
             if len(self.recent_events) > 250:
@@ -1086,6 +1159,8 @@ class UserWorkspace:
                 self.status_label = f"Step {event.get('step', 0)}"
                 if event.get("screenshot") and event.get("run_id"):
                     self.latest_screenshot = f"/api/runs/{event['run_id']}/{event['screenshot']}"
+                if event.get("url"):
+                    self.latest_browser_url = str(event["url"])
             elif etype == "ask_user":
                 self.status_label = "Waiting for input"
             elif etype == "stopped":
@@ -1338,7 +1413,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         root_path = (Path(cfg.logging.runs_dir) / run_id / "screenshots").resolve()
         if not str(file_path).startswith(str(root_path)) or not file_path.exists():
             raise HTTPException(status_code=404, detail="Screenshot not found")
-        return FileResponse(file_path)
+        return FileResponse(file_path, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/run")
     async def api_start_run(req: RunRequest, request: Request) -> dict[str, Any]:
@@ -1470,6 +1545,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="Another desktop task is currently running.")
         if ws.job_hunter.is_running:
             raise HTTPException(status_code=409, detail="Job Hunter is already running.")
+        if ws.remote_login.active:
+            ws.remote_login.stop()
         profile = state.job_tracker.get_user_profile(user_id=uid)
         if profile.resume_path and not profile.resume_text:
             profile.resume_text = extract_resume_text(profile.resume_path)
@@ -1489,6 +1566,11 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     async def api_remote_browser_start(req: BrowserStartRequest, request: Request) -> dict[str, Any]:
         uid, _ = _resolve_user_context(request, state)
         ws = state.for_user(uid)
+        if ws.job_hunter.is_running:
+            raise HTTPException(
+                status_code=409,
+                detail="Job Hunter is currently running in this browser profile. Stop Job Hunter first.",
+            )
         ws.remote_login.start(req.platform)
         return {"ok": True, "platform": req.platform}
 
@@ -1496,13 +1578,18 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     async def api_remote_browser_frame(request: Request) -> Response:
         uid, _ = _resolve_user_context(request, state)
         ws = state.for_user(uid)
+        headers: dict[str, str] = {"Cache-Control": "no-store"}
+        if ws.remote_login.current_url:
+            headers["X-Browser-URL"] = ws.remote_login.current_url
+        if ws.remote_login.last_error:
+            headers["X-Browser-Error"] = ws.remote_login.last_error[:240]
         frame = ws.remote_login.latest_frame
         if not frame:
-            return Response(status_code=204)
+            return Response(status_code=204, headers=headers)
         return Response(
             content=frame,
             media_type="image/jpeg",
-            headers={"X-Browser-URL": ws.remote_login.current_url or ""},
+            headers=headers,
         )
 
     @app.post("/api/jobs/browser/click")
@@ -1574,6 +1661,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                         "run_id": room.active_run_id,
                         "pending_question": room.pending_question,
                         "latest_screenshot": room.latest_screenshot,
+                        "latest_browser_url": room.latest_browser_url,
                         "events": room.recent_events[-100:],
                     },
                     default=str,

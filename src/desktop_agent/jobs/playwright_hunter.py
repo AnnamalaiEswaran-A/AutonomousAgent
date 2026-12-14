@@ -589,12 +589,38 @@ class PlaywrightJobHunter:
                 f"Step {self.step + 1} • {label or page.title() or 'Browser'}",
                 event_type="observation",
                 active_window=page.title(),
+                url=getattr(page, "url", "") or "",
                 ui_element_count=0,
                 screenshot=rel,
             )
         except Exception:
             if label:
                 self._log(label)
+
+    def _emit_live_frame(self, page: Page) -> None:
+        """Emit a lightweight live browser tab preview frame without altering step counts or logs."""
+        try:
+            img = page.screenshot(type="jpeg", quality=65)
+            if not isinstance(img, (bytes, bytearray)):
+                return
+            shot_dir = self.recorder.run_dir / "screenshots"
+            shot_dir.mkdir(parents=True, exist_ok=True)
+            (shot_dir / "live_pw.jpg").write_bytes(bytes(img))
+            url = getattr(page, "url", "") or ""
+            try:
+                title = page.title() or ""
+            except Exception:
+                title = ""
+            self.on_event(
+                {
+                    "type": "live_frame",
+                    "screenshot": "screenshots/live_pw.jpg",
+                    "url": str(url),
+                    "title": str(title),
+                }
+            )
+        except Exception:
+            pass
 
     def _ask_user(self, question: str) -> str:
         norm_q = question.strip().lower()
@@ -1347,6 +1373,7 @@ Return STRICT JSON ONLY:
             try:
                 page.goto(people_url, wait_until="domcontentloaded", timeout=15000)
                 self._human_pause(page, 1400, 2200)
+                self._emit_live_frame(page)
             except Exception:
                 continue
 
@@ -1365,6 +1392,7 @@ Return STRICT JSON ONLY:
             try:
                 page.goto(f"{people_comp}/people/", wait_until="domcontentloaded", timeout=15000)
                 self._human_pause(page, 1400, 2200)
+                self._emit_live_frame(page)
                 try:
                     page.evaluate("window.scrollBy(0, 600)")
                     page.wait_for_timeout(800)
@@ -1505,6 +1533,7 @@ Return STRICT JSON ONLY:
                     page.goto(job_url, wait_until="domcontentloaded", timeout=20000)
 
                 self._human_pause(page, 1400, 2200)
+                self._emit_live_frame(page)
 
                 # Extract refined title, company, company URL, and JD text in one DOM read
                 is_view_page = "/jobs/view/" in (page.url or "")
@@ -1691,6 +1720,7 @@ Return STRICT JSON ONLY:
                     answers = self._resolve_field_answers(fields)
                     self._fill_modal_fields(page, modal_sel, fields, answers)
                     self._human_pause(page, 500, 900)
+                    self._emit_live_frame(page)
 
                     sig = json.dumps([(f["id"], f["label"], f.get("value", "")) for f in fields], sort_keys=True)
                     if sig == last_sig:
@@ -1867,6 +1897,7 @@ Return STRICT JSON ONLY:
             body_lower = (job_page.inner_text("body") or "").lower()
             if "successfully applied" in body_lower or "you have successfully applied" in body_lower:
                 return True
+            self._emit_live_frame(job_page)
 
             chat = job_page.evaluate(_EXTRACT_NAUKRI_CHAT_JS)
             if not chat:
@@ -2048,6 +2079,7 @@ Return ONLY JSON:
             try:
                 job_page.goto(href, wait_until="domcontentloaded", timeout=25000)
                 self._human_pause(job_page, 1600, 2500)
+                self._emit_live_frame(job_page)
 
                 if company == "Unknown Company":
                     comp_el = job_page.locator("div[class*='jd-header-comp-name'] a, a[class*='comp-name']").first
@@ -2104,6 +2136,7 @@ Return ONLY JSON:
                 self._log(f"Clicking Naukri Apply: {job_title} at {company}")
                 apply_btn.click(timeout=5000)
                 self._human_pause(job_page, 1800, 2600)
+                self._emit_live_frame(job_page)
 
                 # If clicking Apply opened an external company URL, skip cleanly
                 if "naukri.com" not in job_page.url.lower():
