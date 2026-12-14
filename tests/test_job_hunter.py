@@ -931,3 +931,26 @@ def test_resolve_field_answers_falls_back_on_llm_auth_error(tmp_path):
     assert ans["inp_1"] == "10 LPA"
     assert ans["rad_0"] == "Yes"
     assert ans["chk_0"] == "checked"
+
+
+def test_cleanup_stale_profile_locks_handles_docker_hostname_change(tmp_path, monkeypatch):
+    import os
+    from desktop_agent.jobs.playwright_hunter import _cleanup_stale_profile_locks
+
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    cookie = prof / "SingletonCookie"
+    sock = prof / "SingletonSocket"
+    lock = prof / "SingletonLock"
+    cookie.write_text("123")
+    sock.write_text("abc")
+
+    # Simulate symlink created by a previous Docker container hostname
+    monkeypatch.setattr(os.path, "islink", lambda p: str(p).endswith("SingletonLock"))
+    monkeypatch.setattr(os, "readlink", lambda _p: "oldcontainer123-448")
+    lock.write_text("placeholder")
+
+    _cleanup_stale_profile_locks(prof)
+    assert not lock.exists()
+    assert not cookie.exists()
+    assert not sock.exists()

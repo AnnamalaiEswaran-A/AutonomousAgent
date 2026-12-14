@@ -7,6 +7,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -577,6 +578,44 @@ def linux_xvfb_display(start_openbox: bool = False) -> Iterator[Optional[dict[st
                     pass
 
 
+def _cleanup_stale_profile_locks(profile_dir: Path) -> None:
+    """Remove Chromium Singleton* lock files left behind by dead processes or recreated Docker containers."""
+    lock_file = profile_dir / "SingletonLock"
+    cookie_file = profile_dir / "SingletonCookie"
+    sock_file = profile_dir / "SingletonSocket"
+
+    if not lock_file.exists() and not os.path.islink(lock_file):
+        for extra in (cookie_file, sock_file):
+            if extra.exists() or os.path.islink(extra):
+                try:
+                    extra.unlink()
+                except OSError:
+                    pass
+        return
+
+    stale = False
+    if os.path.islink(lock_file):
+        try:
+            target = os.readlink(lock_file)
+            if "-" in target:
+                lock_host, lock_pid = target.rsplit("-", 1)
+                if lock_host and lock_host != socket.gethostname():
+                    stale = True
+                elif sys.platform != "win32" and lock_pid.isdigit() and Path("/proc").exists():
+                    if not Path(f"/proc/{lock_pid}").exists():
+                        stale = True
+        except OSError:
+            stale = True
+
+    if stale:
+        for f in (lock_file, cookie_file, sock_file):
+            if f.exists() or os.path.islink(f):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+
+
 def launch_persistent_browser(
     pw: Any,
     profile_dir: Path,
@@ -585,6 +624,8 @@ def launch_persistent_browser(
     viewport_none: bool = False,
 ) -> BrowserContext:
     """Launch persistent Chromium/Chrome across Windows desktop and Linux/AWS Docker containers."""
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_profile_locks(profile_dir)
     env_hl = os.getenv("PLAYWRIGHT_HEADLESS", "").strip().lower()
     if headless is None:
         if env_hl in {"1", "true", "yes"}:

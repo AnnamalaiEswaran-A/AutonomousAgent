@@ -80,6 +80,7 @@ class FullDayJobHunter:
                 self.next_cycle_at = None
                 self.last_status = f"Running cycle #{self.cycle_count}"
 
+                recorder = None
                 try:
                     llm = create_llm_client(self.base_config)
                     recorder = RunRecorder.create(
@@ -117,6 +118,12 @@ class FullDayJobHunter:
                     self.last_status = f"Cycle #{self.cycle_count}: {result.get('summary')}"
                 except Exception as exc:
                     self.last_status = f"Cycle #{self.cycle_count} error: {exc}"
+                    if recorder is not None:
+                        try:
+                            recorder.log_event("stopped", 0, {"reason": str(exc), "human": f"Job Hunter error: {exc}"})
+                            recorder.finish(status="error", summary=str(exc), steps_taken=0)
+                        except Exception:
+                            pass
                     self.on_event({"type": "stopped", "step": 0, "reason": str(exc), "human": f"Job Hunter error: {exc}"})
 
                 if not full_day or self._stop_event.is_set():
