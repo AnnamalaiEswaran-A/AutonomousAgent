@@ -7,15 +7,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml README.md config.yaml ./
-COPY src ./src
+COPY pyproject.toml README.md ./
+RUN mkdir -p src/desktop_agent && touch src/desktop_agent/__init__.py
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libatomic1 ca-certificates \
+    && apt-get install -y --no-install-recommends libatomic1 ca-certificates xvfb x11vnc openbox novnc xauth \
     && pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -e . \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
+
+COPY config.yaml ./
+COPY src ./src
+RUN pip install --no-cache-dir --no-deps -e .
 
 RUN mkdir -p /app/data /app/runs
 

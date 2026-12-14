@@ -176,10 +176,28 @@ def test_job_hunter_live_frame_and_browser_lock_guards(tmp_path, monkeypatch):
 
     ws = app.state.dashboard.for_user(uid)
 
-    # Desktop page has Job Hunter live browser tab preview & remote status indicator
+    # Desktop page has Job Hunter live browser tab preview & direct browser launcher (no password inputs)
     dash_html = client.get("/").text
     assert "hunterScreenPreview" in dash_html
     assert "remoteBrowserStatus" in dash_html
+    assert "remoteTypeInput" not in dash_html
+    assert "Open LinkedIn &amp; Naukri Browser" in dash_html
+
+    # /browser route requires login when multi-user enabled and loads cleanly when authenticated
+    anon = TestClient(app)
+    assert anon.get("/browser", follow_redirects=False).status_code == 302
+    br_resp = client.get("/browser")
+    assert br_resp.status_code == 200
+    assert "LinkedIn Login" in br_resp.text
+    assert "Naukri Login" in br_resp.text
+
+    # Browser status & tab endpoints
+    st_resp = client.get("/api/jobs/browser/status")
+    assert st_resp.status_code == 200
+    assert "vnc_ready" in st_resp.json()
+    tab_resp = client.post("/api/jobs/browser/tab", json={"platform": "naukri"})
+    assert tab_resp.status_code == 200
+    assert ws.remote_login.active_tab == "naukri"
 
     # live_frame updates latest_screenshot/latest_browser_url without flooding recent_events
     ws.broadcast({"type": "hunter_cycle_started", "step": 0, "cycle": 1, "run_id": "run_xyz"})

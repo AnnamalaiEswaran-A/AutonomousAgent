@@ -261,23 +261,19 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         </div>
 
         <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
-        <label style="margin-top:0;">Cloud / Mobile Account Login (Connect LinkedIn & Naukri)</label>
+        <label style="margin-top:0;">LinkedIn & Naukri Browser Login (opens browser tabs directly — no passwords entered here)</label>
         <div class="row" style="flex-wrap:wrap;margin-top:6px;">
-          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="startRemoteBrowser('linkedin')">Connect LinkedIn</button>
-          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="startRemoteBrowser('naukri')">Connect Naukri</button>
-          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="stopRemoteBrowser()">Save Session & Close</button>
+          <button onclick="startRemoteBrowser('both')">Open LinkedIn &amp; Naukri Browser</button>
+          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="startRemoteBrowser('linkedin')">LinkedIn Tab</button>
+          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="startRemoteBrowser('naukri')">Naukri Tab</button>
+          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="stopRemoteBrowser()">Save Session &amp; Close</button>
         </div>
         <div id="remoteBrowserBox" class="remote-box">
-          <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">
-            Tap inside the preview to focus fields/buttons, then type below (saved to your private browser session):
+          <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
+            <span id="remoteBrowserStatus" style="font-size:12px;color:var(--accent);word-break:break-all;">Opening browser window...</span>
+            <a href="/browser" target="LinkedInNaukriBrowser" style="font-size:12px;color:var(--accent);font-weight:600;text-decoration:none;">Open Browser Window ↗</a>
           </div>
-          <div id="remoteBrowserStatus" style="font-size:11px;color:var(--accent);margin-bottom:6px;word-break:break-all;">Starting remote browser...</div>
-          <img id="remoteBrowserImg" class="remote-frame" alt="Remote Browser Login" onclick="clickRemoteBrowser(event)" />
-          <div class="row" style="margin-top:8px;">
-            <input id="remoteTypeInput" placeholder="Type email / password / OTP..." style="margin:0;flex:1;" onkeydown="if(event.key==='Enter') sendRemoteType()" />
-            <button style="padding:8px 12px;font-size:12px;" onclick="sendRemoteType()">Type</button>
-            <button class="secondary" style="padding:8px 10px;font-size:12px;" onclick="sendRemoteKey('Enter')">Enter</button>
-          </div>
+          <iframe id="remoteBrowserVncFrame" src="about:blank" style="width:100%;height:560px;border:1px solid var(--border);border-radius:8px;background:#000;display:none;"></iframe>
         </div>
       </section>
     </div>
@@ -667,90 +663,48 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       location.href = '/login';
     }
 
-    let remoteTimer = null;
+    let remotePopup = null;
     async function startRemoteBrowser(platform) {
+      remotePopup = window.open(
+        '/browser',
+        'LinkedInNaukriBrowser',
+        'width=1360,height=860,resizable=yes,scrollbars=yes'
+      );
       const res = await fetch('/api/jobs/browser/start', {
         method:'POST',
         headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
         body:JSON.stringify({ platform })
       });
-      if (!res.ok) return alert(await res.text());
+      if (!res.ok) {
+        if (remotePopup && !remotePopup.closed) remotePopup.close();
+        return alert(await res.text());
+      }
       document.getElementById('remoteBrowserBox').style.display = 'block';
       const st = document.getElementById('remoteBrowserStatus');
-      if (st) {
-        st.style.color = 'var(--accent)';
-        st.textContent = `Launching ${platform} login browser... (takes ~3-5s on first open)`;
+      const vncFrame = document.getElementById('remoteBrowserVncFrame');
+      if (!remotePopup || remotePopup.closed) {
+        if (st) st.textContent = 'Browser session opened below (LinkedIn & Naukri tabs):';
+        if (vncFrame) {
+          vncFrame.style.display = 'block';
+          vncFrame.src = '/browser?embed=1';
+        }
+      } else {
+        if (st) st.textContent = 'Browser window opened with LinkedIn & Naukri login pages.';
+        if (vncFrame) {
+          vncFrame.style.display = 'none';
+          vncFrame.src = 'about:blank';
+        }
+        try { remotePopup.focus(); } catch {}
       }
-      refreshRemoteFrame();
-      if (remoteTimer) clearInterval(remoteTimer);
-      remoteTimer = setInterval(refreshRemoteFrame, 1400);
-    }
-
-    async function refreshRemoteFrame() {
-      const box = document.getElementById('remoteBrowserBox');
-      if (!box || box.style.display === 'none') return;
-      const res = await fetch(`/api/jobs/browser/frame?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`, {
-        headers:{'X-Agent-Token': TOKEN}
-      });
-      const st = document.getElementById('remoteBrowserStatus');
-      const err = res.headers.get('X-Browser-Error');
-      const url = res.headers.get('X-Browser-URL');
-      if (err && st) {
-        st.style.color = '#fca5a5';
-        st.textContent = `Browser error: ${err}`;
-      } else if (st && url) {
-        st.style.color = 'var(--accent)';
-        st.textContent = `Opened URL: ${url}`;
-      }
-      if (res.status === 200) {
-        const blob = await res.blob();
-        const img = document.getElementById('remoteBrowserImg');
-        if (img.dataset.objUrl) URL.revokeObjectURL(img.dataset.objUrl);
-        const objUrl = URL.createObjectURL(blob);
-        img.dataset.objUrl = objUrl;
-        img.src = objUrl;
-      }
-    }
-
-    async function clickRemoteBrowser(ev) {
-      const img = document.getElementById('remoteBrowserImg');
-      const rect = img.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const x = Math.round(((ev.clientX - rect.left) / rect.width) * 1366);
-      const y = Math.round(((ev.clientY - rect.top) / rect.height) * 820);
-      await fetch('/api/jobs/browser/click', {
-        method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
-        body:JSON.stringify({ x, y })
-      });
-      setTimeout(refreshRemoteFrame, 450);
-    }
-
-    async function sendRemoteType() {
-      const inp = document.getElementById('remoteTypeInput');
-      const text = inp.value;
-      if (!text) return;
-      inp.value = '';
-      await fetch('/api/jobs/browser/type', {
-        method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
-        body:JSON.stringify({ text })
-      });
-      setTimeout(refreshRemoteFrame, 450);
-    }
-
-    async function sendRemoteKey(key) {
-      await fetch('/api/jobs/browser/key', {
-        method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
-        body:JSON.stringify({ key })
-      });
-      setTimeout(refreshRemoteFrame, 450);
     }
 
     async function stopRemoteBrowser() {
-      if (remoteTimer) { clearInterval(remoteTimer); remoteTimer = null; }
       await fetch('/api/jobs/browser/stop', { method:'POST', headers:{'X-Agent-Token': TOKEN} });
+      const vncFrame = document.getElementById('remoteBrowserVncFrame');
+      if (vncFrame) { vncFrame.src = 'about:blank'; vncFrame.style.display = 'none'; }
+      if (remotePopup && !remotePopup.closed) {
+        try { remotePopup.close(); } catch {}
+      }
       document.getElementById('remoteBrowserBox').style.display = 'none';
     }
 
@@ -959,6 +913,203 @@ _MOBILE_HTML = """<!DOCTYPE html>
 """
 
 
+_BROWSER_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LinkedIn &amp; Naukri Browser</title>
+  <style>
+    :root { --bg:#0b1020; --card:#131a2e; --border:#24304d; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --danger:#ef4444; }
+    * { box-sizing:border-box; font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    html, body { margin:0; height:100%; background:#050814; color:var(--text); display:flex; flex-direction:column; overflow:hidden; }
+    .topbar { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 14px; background:var(--card); border-bottom:1px solid var(--border); flex-wrap:wrap; }
+    .row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    button { border:none; border-radius:6px; padding:7px 12px; font-size:12px; font-weight:600; cursor:pointer; color:#fff; background:#0284c7; }
+    button.secondary { background:#334155; }
+    button.danger { background:var(--danger); }
+    button.tab-active { background:#0284c7; outline:1px solid var(--accent); }
+    .badge { font-size:11px; padding:3px 9px; border-radius:999px; background:#0f172a; color:var(--accent); border:1px solid var(--border); }
+    .stage { flex:1; position:relative; display:flex; align-items:center; justify-content:center; overflow:auto; background:#000; }
+    #vncScreen { width:100%; height:100%; }
+    #fallbackWrap { display:none; width:100%; height:100%; flex-direction:column; align-items:center; justify-content:center; padding:12px; }
+    #fallbackImg { max-width:100%; max-height:100%; border:1px solid var(--border); border-radius:6px; cursor:pointer; outline:none; }
+    .notice { font-size:13px; color:var(--muted); margin-bottom:8px; text-align:center; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="row">
+      <strong style="color:var(--accent);font-size:14px;">LinkedIn &amp; Naukri Browser</strong>
+      <span id="statusBadge" class="badge">Launching Chrome...</span>
+    </div>
+    <div class="row">
+      <button id="tabLinkedin" class="secondary tab-active" onclick="switchBrowserTab('linkedin')">LinkedIn Login</button>
+      <button id="tabNaukri" class="secondary" onclick="switchBrowserTab('naukri')">Naukri Login</button>
+      <button class="secondary" onclick="focusMobileKb()">Keyboard</button>
+      <button class="danger" onclick="saveAndClose()">Save Session &amp; Close</button>
+    </div>
+  </div>
+  <div class="stage">
+    <div id="vncScreen"></div>
+    <div id="fallbackWrap">
+      <div id="fallbackNotice" class="notice">Opening LinkedIn &amp; Naukri login pages...</div>
+      <img id="fallbackImg" tabindex="0" alt="LinkedIn and Naukri Login Browser" onclick="clickFallback(event)" />
+    </div>
+  </div>
+  <input id="mobKbInput" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+         style="position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;" />
+
+  <script type="module">
+    const statusEl = document.getElementById('statusBadge');
+    const vncEl = document.getElementById('vncScreen');
+    const fbWrap = document.getElementById('fallbackWrap');
+    const fbNotice = document.getElementById('fallbackNotice');
+    const fbImg = document.getElementById('fallbackImg');
+    const mobInput = document.getElementById('mobKbInput');
+    let rfb = null;
+    let mode = 'starting';
+    let fbTimer = null;
+
+    window.switchBrowserTab = async (platform) => {
+      document.getElementById('tabLinkedin').classList.toggle('tab-active', platform === 'linkedin');
+      document.getElementById('tabNaukri').classList.toggle('tab-active', platform === 'naukri');
+      await fetch('/api/jobs/browser/tab', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ platform })
+      });
+      if (mode !== 'vnc') setTimeout(refreshFallback, 400);
+    };
+
+    window.focusMobileKb = () => {
+      if (rfb && rfb.focus) { rfb.focus(); }
+      mobInput.focus();
+    };
+
+    window.saveAndClose = async () => {
+      await fetch('/api/jobs/browser/stop', { method:'POST' });
+      try { window.close(); } catch {}
+      location.href = '/?tab=jobs';
+    };
+
+    window.clickFallback = async (ev) => {
+      const r = fbImg.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const x = Math.round(((ev.clientX - r.left) / r.width) * 1366);
+      const y = Math.round(((ev.clientY - r.top) / r.height) * 820);
+      fbImg.focus();
+      await fetch('/api/jobs/browser/click', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ x, y })
+      });
+      setTimeout(refreshFallback, 450);
+    };
+
+    async function refreshFallback() {
+      const res = await fetch('/api/jobs/browser/frame?t=' + Date.now());
+      if (res.status === 200) {
+        const blob = await res.blob();
+        if (fbImg.dataset.objUrl) URL.revokeObjectURL(fbImg.dataset.objUrl);
+        const u = URL.createObjectURL(blob);
+        fbImg.dataset.objUrl = u;
+        fbImg.src = u;
+      }
+    }
+
+    async function startVnc() {
+      const { default: RFB } = await import('/novnc/core/rfb.js');
+      const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      rfb = new RFB(vncEl, `${wsProto}//${location.host}/ws/browser`);
+      rfb.scaleViewport = true;
+      rfb.resizeSession = false;
+      rfb.focusOnClick = true;
+      rfb.addEventListener('connect', () => {
+        statusEl.textContent = 'Live Browser Ready — Click & Sign In';
+      });
+      rfb.addEventListener('disconnect', () => {
+        statusEl.textContent = 'Browser Closed';
+      });
+    }
+
+    // Direct keyboard forwarding when fallback preview mode is active
+    window.addEventListener('keydown', async (ev) => {
+      if (mode === 'vnc' || !mode || mode === 'starting') return;
+      if (ev.metaKey || ev.ctrlKey) return;
+      if (ev.key.length === 1) {
+        ev.preventDefault();
+        await fetch('/api/jobs/browser/type', {
+          method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ text: ev.key })
+        });
+      } else if (['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp'].includes(ev.key)) {
+        ev.preventDefault();
+        await fetch('/api/jobs/browser/key', {
+          method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ key: ev.key })
+        });
+      }
+      setTimeout(refreshFallback, 300);
+    });
+
+    mobInput.addEventListener('input', async () => {
+      const v = mobInput.value;
+      if (!v) return;
+      mobInput.value = '';
+      if (rfb && rfb.sendKey) {
+        for (const ch of v) {
+          rfb.sendKey(ch.charCodeAt(0), null, true);
+          rfb.sendKey(ch.charCodeAt(0), null, false);
+        }
+      } else {
+        await fetch('/api/jobs/browser/type', {
+          method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ text: v })
+        });
+        setTimeout(refreshFallback, 300);
+      }
+    });
+
+    async function boot() {
+      for (let i = 0; i < 40; i++) {
+        const res = await fetch('/api/jobs/browser/status');
+        if (res.ok) {
+          const st = await res.json();
+          if (st.last_error) {
+            statusEl.textContent = 'Error: ' + st.last_error.slice(0, 80);
+            fbWrap.style.display = 'flex';
+            fbNotice.textContent = st.last_error;
+            return;
+          }
+          if (st.mode === 'vnc' && st.vnc_ready) {
+            mode = 'vnc';
+            vncEl.style.display = 'block';
+            fbWrap.style.display = 'none';
+            await startVnc();
+            return;
+          }
+          if (st.mode === 'local_gui' || st.mode === 'screenshot') {
+            mode = st.mode;
+            vncEl.style.display = 'none';
+            fbWrap.style.display = 'flex';
+            statusEl.textContent = st.mode === 'local_gui' ? 'Desktop Chrome Opened' : 'Interactive Browser Ready';
+            fbNotice.textContent = st.mode === 'local_gui'
+              ? 'Chrome opened on your desktop with LinkedIn & Naukri tabs (you can also click/type directly here).'
+              : 'Click any field below and type directly with your keyboard.';
+            refreshFallback();
+            if (!fbTimer) fbTimer = setInterval(refreshFallback, 1100);
+            return;
+          }
+        }
+        await new Promise(r => setTimeout(r, 400));
+      }
+      statusEl.textContent = 'Timed out waiting for browser';
+    }
+    boot();
+  </script>
+</body>
+</html>
+"""
+
+
 _LOGIN_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1062,6 +1213,10 @@ class AuthRequest(BaseModel):
 
 
 class BrowserStartRequest(BaseModel):
+    platform: str = "both"
+
+
+class BrowserTabRequest(BaseModel):
     platform: str = "linkedin"
 
 
@@ -1301,6 +1456,20 @@ def _resolve_user_context(request: Request, state: DashboardState) -> tuple[str,
     return "default", None
 
 
+def _resolve_ws_user_id(ws_conn: WebSocket, state: DashboardState) -> Optional[str]:
+    """Authenticate a WebSocket connection via session cookie or pairing token."""
+    session_tok = ws_conn.cookies.get("agent_session") or ""
+    user = state.job_tracker.get_user_by_session(session_tok) if session_tok else None
+    if user:
+        return str(user["id"])
+    client_host = ws_conn.client.host if ws_conn.client else None
+    if not _is_loopback_host(client_host) or _multi_user_required():
+        token = ws_conn.query_params.get("token") or ws_conn.cookies.get("agent_token") or ""
+        if not token or not secrets.compare_digest(token, state.pairing_token):
+            return None
+    return "default"
+
+
 def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     cfg = config or load_config()
     state = DashboardState(cfg)
@@ -1379,6 +1548,31 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         resp = HTMLResponse(content=page)
         resp.set_cookie("agent_token", state.pairing_token, httponly=False, samesite="lax")
         return resp
+
+    @app.get("/browser", response_class=HTMLResponse)
+    async def browser_page(request: Request) -> Response:
+        try:
+            _resolve_user_context(request, state)
+        except HTTPException:
+            return RedirectResponse(url="/login", status_code=302)
+        return HTMLResponse(content=_BROWSER_HTML)
+
+    @app.get("/novnc/{asset_path:path}")
+    async def novnc_asset(asset_path: str) -> FileResponse:
+        root = Path("/usr/share/novnc").resolve()
+        target = (root / asset_path).resolve()
+        if not root.exists() or not str(target).startswith(str(root)) or not target.is_file():
+            raise HTTPException(status_code=404, detail="noVNC asset not found")
+        suffix = target.suffix.lower()
+        media_type = {
+            ".js": "application/javascript",
+            ".mjs": "application/javascript",
+            ".css": "text/css",
+            ".html": "text/html",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+        }.get(suffix)
+        return FileResponse(target, media_type=media_type)
 
     @app.get("/api/qr")
     async def api_qr(request: Request) -> dict[str, Any]:
@@ -1574,6 +1768,17 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         ws.remote_login.start(req.platform)
         return {"ok": True, "platform": req.platform}
 
+    @app.get("/api/jobs/browser/status")
+    async def api_remote_browser_status(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        return state.for_user(uid).remote_login.status_dict()
+
+    @app.post("/api/jobs/browser/tab")
+    async def api_remote_browser_tab(req: BrowserTabRequest, request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        state.for_user(uid).remote_login.switch_tab(req.platform)
+        return {"ok": True, "platform": req.platform}
+
     @app.get("/api/jobs/browser/frame")
     async def api_remote_browser_frame(request: Request) -> Response:
         uid, _ = _resolve_user_context(request, state)
@@ -1634,20 +1839,79 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             paused = ws.active_safety.toggle_pause()
         return {"ok": True, "paused": paused}
 
+    @app.websocket("/ws/browser")
+    async def websocket_browser_vnc(ws_conn: WebSocket) -> None:
+        uid = _resolve_ws_user_id(ws_conn, state)
+        if uid is None:
+            await ws_conn.close(code=1008)
+            return
+        room = state.for_user(uid)
+
+        port: Optional[int] = None
+        for _ in range(40):
+            port = room.remote_login.vnc_port
+            if port:
+                break
+            await asyncio.sleep(0.25)
+        if not port:
+            await ws_conn.close(code=1011)
+            return
+
+        req_protos = [
+            p.strip().lower()
+            for p in (ws_conn.headers.get("sec-websocket-protocol") or "").split(",")
+            if p.strip()
+        ]
+        await ws_conn.accept(subprotocol="binary" if "binary" in req_protos else None)
+
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        except Exception:
+            await ws_conn.close(code=1011)
+            return
+
+        async def ws_to_tcp() -> None:
+            try:
+                while True:
+                    data = await ws_conn.receive_bytes()
+                    writer.write(data)
+                    await writer.drain()
+            except Exception:
+                pass
+
+        async def tcp_to_ws() -> None:
+            try:
+                while True:
+                    chunk = await reader.read(65536)
+                    if not chunk:
+                        break
+                    await ws_conn.send_bytes(chunk)
+            except Exception:
+                pass
+
+        t1 = asyncio.create_task(ws_to_tcp())
+        t2 = asyncio.create_task(tcp_to_ws())
+        try:
+            await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            t1.cancel()
+            t2.cancel()
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            try:
+                await ws_conn.close()
+            except Exception:
+                pass
+
     @app.websocket("/ws")
     async def websocket_endpoint(ws_conn: WebSocket) -> None:
-        uid = "default"
-        session_tok = ws_conn.cookies.get("agent_session") or ""
-        user = state.job_tracker.get_user_by_session(session_tok) if session_tok else None
-        if user:
-            uid = str(user["id"])
-        else:
-            client_host = ws_conn.client.host if ws_conn.client else None
-            if not _is_loopback_host(client_host) or _multi_user_required():
-                token = ws_conn.query_params.get("token") or ws_conn.cookies.get("agent_token") or ""
-                if not token or not secrets.compare_digest(token, state.pairing_token):
-                    await ws_conn.close(code=1008)
-                    return
+        uid = _resolve_ws_user_id(ws_conn, state)
+        if uid is None:
+            await ws_conn.close(code=1008)
+            return
 
         room = state.for_user(uid)
         await ws_conn.accept()

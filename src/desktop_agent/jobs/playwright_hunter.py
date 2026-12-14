@@ -506,7 +506,13 @@ Return STRICT JSON ONLY:
     return {"ok": False, "score": 0, "reason": fb_reason, "matched_skills": []}
 
 
-def launch_persistent_browser(pw: Any, profile_dir: Path, headless: bool | None = None) -> BrowserContext:
+def launch_persistent_browser(
+    pw: Any,
+    profile_dir: Path,
+    headless: bool | None = None,
+    env: dict[str, str] | None = None,
+    viewport_none: bool = False,
+) -> BrowserContext:
     """Launch persistent Chromium/Chrome across Windows desktop and Linux/AWS Docker containers."""
     env_hl = os.getenv("PLAYWRIGHT_HEADLESS", "").strip().lower()
     if headless is None:
@@ -515,18 +521,22 @@ def launch_persistent_browser(pw: Any, profile_dir: Path, headless: bool | None 
         elif env_hl in {"0", "false", "no"}:
             headless = False
         else:
-            headless = sys.platform != "win32" and not os.getenv("DISPLAY")
+            headless = sys.platform != "win32" and not (env or {}).get("DISPLAY") and not os.getenv("DISPLAY")
 
     args = ["--disable-blink-features=AutomationControlled"]
+    if not headless:
+        args.extend(["--window-size=1366,840", "--window-position=0,0"])
     if sys.platform != "win32":
         args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
 
     launch_kwargs: dict[str, Any] = {
         "user_data_dir": str(profile_dir),
         "headless": headless,
-        "viewport": {"width": 1366, "height": 820},
+        "viewport": None if viewport_none else {"width": 1366, "height": 820},
         "args": args,
     }
+    if env is not None:
+        launch_kwargs["env"] = env
     if sys.platform == "win32" and not headless:
         try:
             ctx = pw.chromium.launch_persistent_context(channel="chrome", **launch_kwargs)
