@@ -19,7 +19,11 @@ from urllib.parse import quote_plus
 
 from playwright.sync_api import BrowserContext, Page, sync_playwright
 
-from desktop_agent.jobs.resume import clean_resume_path, extract_resume_text
+from desktop_agent.jobs.resume import (
+    clean_resume_path,
+    extract_current_company_from_resume,
+    extract_resume_text,
+)
 from desktop_agent.jobs.tracker import JobProfile, JobTrackerDB
 from desktop_agent.llm.base import BaseLLMClient, ChatTurn
 from desktop_agent.logging_utils import RunRecorder
@@ -260,6 +264,43 @@ _UNRELATED_TITLE_RE = re.compile(
     r"\b(?:talent\s+acquisition|recruiter|hr|human\s+resources|sales\s+executive|business\s+development|telecaller|bpo|marketing|accountant|teacher|nurse|driver|delivery)\b",
     re.IGNORECASE,
 )
+_COMPANY_SUFFIXES = {
+    "pvt", "private", "ltd", "limited", "inc", "incorporated", "corp", "corporation",
+    "llp", "llc", "co", "company", "india", "technologies", "technology", "solutions",
+    "systems", "services", "software", "labs", "global", "group",
+}
+
+
+def _normalize_company_name(name: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
+    tokens = [t for t in cleaned.split() if t]
+    while len(tokens) > 1 and tokens[-1] in _COMPANY_SUFFIXES:
+        tokens.pop()
+    return " ".join(tokens)
+
+
+def is_same_company(candidate_company: str, blocked_companies: list[str]) -> bool:
+    """Return True if candidate_company matches any excluded/current employer name."""
+    if not candidate_company or not blocked_companies:
+        return False
+    raw_cand = re.sub(r"[^a-z0-9]+", " ", candidate_company.lower()).strip()
+    norm_cand = _normalize_company_name(candidate_company)
+    if not raw_cand or raw_cand == "unknown company":
+        return False
+
+    for blk in blocked_companies:
+        raw_blk = re.sub(r"[^a-z0-9]+", " ", (blk or "").lower()).strip()
+        norm_blk = _normalize_company_name(blk)
+        for target_c, target_b in ((norm_cand, norm_blk), (raw_cand, raw_blk)):
+            if not target_c or not target_b or len(target_b) < 2:
+                continue
+            if target_c == target_b:
+                return True
+            if len(target_b) >= 3 and re.search(rf"(?:^|\s){re.escape(target_b)}(?:\s|$)", target_c):
+                return True
+            if len(target_c) >= 4 and re.search(rf"(?:^|\s){re.escape(target_c)}(?:\s|$)", target_b):
+                return True
+    return False
 
 
 def extract_hr_emails(jd_text: str) -> list[str]:
@@ -711,6 +752,56 @@ class PlaywrightJobHunter:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.qa_cache: dict[str, str] = {}
         self.step = 0
+        self._blocked_companies: list[str] = self._resolve_blocked_companies()
+
+    def _resolve_blocked_companies(self) -> list[str]:
+        """Collect current/excluded employer names from profile, extra_facts, and resume."""
+        found: list[str] = []
+        seen: set[str] = set()
+
+        def _add(val: str) -> None:
+            for part in re.split(r"[,;\n]+", val or ""):
+                item = part.strip()
+                low = item.lower()
+                if item and len(item) >= 2 and low not in {"none", "n/a", "na", "fresher", "self", "unknown company"} and low not in seen:
+                    seen.add(low)
+                    found.append(item)
+
+        _add(getattr(self.profile, "current_company", "") or "")
+        extra = getattr(self.profile, "extra_facts", "") or ""
+        m_extra = re.search(r"current\s+(?:company|employer)\s*[:\-]\s*([^,;\n]+)", extra, re.IGNORECASE)
+        if m_extra:
+            _add(m_extra.group(1))
+
+        resume_txt = (getattr(self.profile, "resume_text", "") or "").strip()
+        if resume_txt:
+            _add(extract_current_company_from_resume(resume_txt))
+            if not found:
+                try:
+                    resp = self.llm.generate(
+                        "Return strictly ONLY the candidate's current/ongoing employer company name, or NONE if unemployed/not mentioned.",
+                        [ChatTurn(role="user", text=resume_txt[:4000])],
+                        [],
+                    )
+                    ans = (resp.text or "").strip().splitlines()[0].strip(" .\"'")
+                    if ans and ans.upper() != "NONE" and len(ans) <= 60:
+                        _add(ans)
+                except Exception:
+                    pass
+        return found
+
+    def _is_current_company(self, company_name: str, company_url: str = "") -> bool:
+        if not self._blocked_companies:
+            return False
+        if is_same_company(company_name, self._blocked_companies):
+            return True
+        if company_url and "/company/" in company_url.lower():
+            m = re.search(r"/company/([^/?#]+)", company_url, re.IGNORECASE)
+            if m:
+                slug = m.group(1).replace("-", " ")
+                if is_same_company(slug, self._blocked_companies):
+                    return True
+        return False
 
     def _human_pause(self, page: Page, low_ms: int = 900, high_ms: int = 2100) -> None:
         page.wait_for_timeout(random.randint(low_ms, high_ms))
@@ -1600,6 +1691,9 @@ Return STRICT JSON ONLY:
     def _send_linkedin_referrals(self, page: Page, company_url: str, company_name: str, job_title: str) -> int:
         if not self.profile.enable_referrals or not company_name or company_name == "Unknown Company" or self.stop_event.is_set():
             return 0
+        if self._is_current_company(company_name, company_url):
+            self._log(f"Skipped referrals for current company: {company_name}")
+            return 0
         sent_count = 0
         limit = max(1, int(self.profile.referrals_per_company))
         deadline = time.monotonic() + 75.0
@@ -1745,6 +1839,10 @@ Return STRICT JSON ONLY:
                 if company.strip().lower() == job_title.strip().lower():
                     company = "Unknown Company"
 
+                if self._is_current_company(company):
+                    self._log(f"Skipped current company job: {job_title} at {company}")
+                    continue
+
                 if self.tracker.has_applied(company=company, job_title=job_title, job_url=job_url, user_id=self.user_id):
                     self._log(f"Skipped already applied: {job_title} at {company}")
                     continue
@@ -1859,6 +1957,12 @@ Return STRICT JSON ONLY:
                     if len(parts) >= 2 and parts[1].lower() != "linkedin":
                         company = parts[1]
                 comp_href = detail.get("compHref") or ""
+                if self._is_current_company(company, comp_href):
+                    self._log(f"Skipped current company job: {job_title} at {company}")
+                    if "/jobs/view/" in (page.url or ""):
+                        page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                        self._human_pause(page, 1000, 1500)
+                    continue
                 jd_text = detail.get("jdText") or ""
                 hr_emails = extract_hr_emails(jd_text)
                 hr_email = ", ".join(hr_emails[:2])
@@ -2375,6 +2479,9 @@ Return ONLY JSON:
             job_title = item["title"]
             company = item["company"] or "Unknown Company"
             href = item["href"]
+            if self._is_current_company(company):
+                self._log(f"Skipped current company Naukri job: {job_title} at {company}")
+                continue
             if self.tracker.has_applied(company=company, job_title=job_title, job_url=href, user_id=self.user_id):
                 continue
 
@@ -2388,6 +2495,9 @@ Return ONLY JSON:
                     comp_el = job_page.locator("div[class*='jd-header-comp-name'] a, a[class*='comp-name']").first
                     if comp_el.count() > 0:
                         company = comp_el.inner_text().strip()
+                if self._is_current_company(company):
+                    self._log(f"Skipped current company Naukri job: {job_title} at {company}")
+                    continue
 
                 naukri_jd = job_page.evaluate(
                     r"""() => {

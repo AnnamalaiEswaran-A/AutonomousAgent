@@ -1015,3 +1015,55 @@ def test_select_radio_option_verifies_checked_and_falls_back(tmp_path):
     assert hunter._select_radio_option(fake_page, modal, field, "Yes") is True
     assert checked_state["val"] is True
     fake_page.keyboard.press.assert_called_with("Space")
+
+
+def test_never_apply_or_refer_to_current_company(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter, is_same_company
+    from desktop_agent.jobs.resume import extract_current_company_from_resume
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text='{"ok": true, "score": 90}')
+
+    assert extract_current_company_from_resume("Experience\nAcme Corp | .NET Developer | Jan 2024 - Present") == "Acme Corp"
+    assert is_same_company("Acme Technologies Pvt. Ltd.", ["Acme Corp"]) is True
+    assert is_same_company("Persistent Systems", ["Acme Corp"]) is False
+
+    db = JobTrackerDB(tmp_path / "curr.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Current company exclusion")
+    logs = []
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(
+            resume_text="Experience\nWebashlar Technologies\n.NET Developer | 2024 - Present",
+            keywords=".NET, C#",
+            enable_referrals=True,
+        ),
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda e: logs.append(e.get("human", "")),
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_curr",
+    )
+    assert any("webashlar" in c.lower() for c in hunter._blocked_companies)
+
+    # Referrals are skipped immediately for current company (including slug match)
+    fake_page = MagicMock()
+    assert hunter._send_linkedin_referrals(fake_page, "https://www.linkedin.com/company/webashlar-technologies/", "Webashlar", ".NET Dev") == 0
+    fake_page.goto.assert_not_called()
+
+    # Naukri search card belonging to current company is skipped before opening job_page
+    nk_page = MagicMock()
+    nk_page.title.return_value = "Naukri"
+    nk_page.locator.return_value.first.count.return_value = 0
+    nk_page.evaluate.return_value = [
+        {"title": ".NET Developer", "company": "Webashlar Pvt Ltd", "href": "https://www.naukri.com/job-1"}
+    ]
+    assert hunter._hunt_naukri(nk_page, 0) == 0
+    nk_page.context.new_page.assert_not_called()
+    assert any("Skipped current company Naukri job" in m for m in logs)

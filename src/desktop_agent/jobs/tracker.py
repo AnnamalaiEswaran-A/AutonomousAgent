@@ -48,6 +48,7 @@ class JobProfile(BaseModel):
     resume_text: str = ""
     keywords: str = ".NET, C#, SQL, React, Vue.js"
     experience_years: str = "2"
+    current_company: str = ""
     expected_ctc: str = "12"
     current_ctc: str = ""
     notice_period_days: str = "30"

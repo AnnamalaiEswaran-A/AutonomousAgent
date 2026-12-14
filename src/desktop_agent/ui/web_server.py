@@ -22,7 +22,7 @@ from pydantic import BaseModel
 from desktop_agent.config import AppConfig, load_config
 from desktop_agent.core.safety import SafetyController
 from desktop_agent.jobs.remote_login import RemoteBrowserLoginSession
-from desktop_agent.jobs.resume import extract_resume_text
+from desktop_agent.jobs.resume import extract_current_company_from_resume, extract_resume_text
 from desktop_agent.jobs.scheduler import FullDayJobHunter
 from desktop_agent.jobs.tracker import JobProfile, JobTrackerDB
 from desktop_agent.logging_utils import format_event_human, get_run_owner, list_runs, load_run_events
@@ -310,6 +310,8 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         <p class="card-sub">Used to score JDs, filter Naukri experience slider, and auto-fill applications.</p>
         <label>Skills / Target Keywords</label>
         <input id="jobKeywords" placeholder=".NET, C#, SQL, React, Vue.js" />
+        <label>Current Company (never apply or send referrals here)</label>
+        <input id="jobCurrentCompany" placeholder="Auto-detected from resume or e.g. Acme Corp" />
         <div class="field-grid">
           <div><label>Experience (yrs)</label><input id="jobExp" /></div>
           <div><label>Notice (days)</label><input id="jobNotice" /></div>
@@ -663,6 +665,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       document.getElementById('jobResumePath').value = p.resume_path || '';
       document.getElementById('resumeStatus').textContent = p.resume_text ? `Extracted ${p.resume_text.length} chars from resume` : 'No resume text extracted yet';
       document.getElementById('jobKeywords').value = p.keywords || '';
+      document.getElementById('jobCurrentCompany').value = p.current_company || '';
       document.getElementById('jobExp').value = p.experience_years || '';
       document.getElementById('jobCurrentCtc').value = p.current_ctc || '';
       document.getElementById('jobCtc').value = p.expected_ctc || '';
@@ -697,6 +700,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       return {
         resume_path: document.getElementById('jobResumePath').value.trim(),
         keywords: document.getElementById('jobKeywords').value.trim(),
+        current_company: document.getElementById('jobCurrentCompany').value.trim(),
         experience_years: document.getElementById('jobExp').value.trim(),
         current_ctc: document.getElementById('jobCurrentCtc').value.trim(),
         expected_ctc: document.getElementById('jobCtc').value.trim(),
@@ -1889,6 +1893,10 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 profile.resume_text = extracted
         elif not profile.resume_text and existing.resume_text:
             profile.resume_text = existing.resume_text
+        if not profile.current_company and profile.resume_text:
+            detected_co = extract_current_company_from_resume(profile.resume_text)
+            if detected_co:
+                profile.current_company = detected_co
         state.job_tracker.save_user_profile(profile, user_id=uid)
         return {"ok": True, "profile": profile.model_dump()}
 
@@ -1903,8 +1911,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         profile = state.job_tracker.get_user_profile(user_id=uid)
         profile.resume_path = str(dest)
         profile.resume_text = extract_resume_text(dest)
+        if not profile.current_company and profile.resume_text:
+            detected_co = extract_current_company_from_resume(profile.resume_text)
+            if detected_co:
+                profile.current_company = detected_co
         state.job_tracker.save_user_profile(profile, user_id=uid)
-        return {"ok": True, "resume_path": profile.resume_path, "chars": len(profile.resume_text)}
+        return {"ok": True, "resume_path": profile.resume_path, "chars": len(profile.resume_text), "current_company": profile.current_company}
 
     @app.get("/api/jobs/tracker")
     async def api_job_tracker(request: Request) -> dict[str, Any]:
