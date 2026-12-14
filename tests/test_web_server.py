@@ -116,6 +116,19 @@ def test_multi_user_auth_and_data_isolation(tmp_path, monkeypatch):
     assert client_a.get("/api/jobs/tracker").json()["stats"]["total_applied"] == 1
     assert client_b.get("/api/jobs/tracker").json()["stats"]["total_applied"] == 0
 
+    login_html = client_anon.get("/login").text
+    assert "Annamalai" not in login_html
+    assert "Alex Taylor" in login_html
+
+    # Recent Runs isolation per user
+    from desktop_agent.logging_utils import RunRecorder
+
+    rec_a = RunRecorder.create(cfg.logging.runs_dir, "Alice task", user_id=uid_a)
+    rec_a.finish("success", "done", 1)
+    assert len(client_a.get("/api/runs").json()) == 1
+    assert client_b.get("/api/runs").json() == []
+    assert client_b.get(f"/api/runs/{rec_a.run_dir.name}/events").status_code == 404
+
     # Logout invalidates session, login restores it
     client_a.post("/api/auth/logout")
     assert client_a.get("/api/jobs/tracker").status_code == 401

@@ -25,7 +25,7 @@ from desktop_agent.jobs.remote_login import RemoteBrowserLoginSession
 from desktop_agent.jobs.resume import extract_resume_text
 from desktop_agent.jobs.scheduler import FullDayJobHunter
 from desktop_agent.jobs.tracker import JobProfile, JobTrackerDB
-from desktop_agent.logging_utils import format_event_human, list_runs, load_run_events
+from desktop_agent.logging_utils import format_event_human, get_run_owner, list_runs, load_run_events
 
 
 def get_lan_ip() -> str:
@@ -1253,7 +1253,7 @@ _LOGIN_HTML = """<!DOCTYPE html>
     </div>
     <div id="nameWrap" style="display:none;">
       <label>Full Name</label>
-      <input id="authName" placeholder="e.g. Annamalai" />
+      <input id="authName" placeholder="e.g. Alex Taylor" />
     </div>
     <label>Email</label>
     <input id="authEmail" type="email" placeholder="you@example.com" />
@@ -1700,14 +1700,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
     @app.get("/api/runs")
     async def api_list_runs(request: Request) -> list[dict[str, Any]]:
-        _resolve_user_context(request, state)
-        return list_runs(cfg.logging.runs_dir)
+        uid, _ = _resolve_user_context(request, state)
+        return list_runs(cfg.logging.runs_dir, user_id=uid)
 
     @app.get("/api/runs/{run_id}/events")
     async def api_run_events(run_id: str, request: Request) -> list[dict[str, Any]]:
-        _resolve_user_context(request, state)
+        uid, _ = _resolve_user_context(request, state)
         run_dir = Path(cfg.logging.runs_dir) / run_id
-        if not run_dir.exists():
+        if not run_dir.exists() or get_run_owner(run_dir) != uid:
             raise HTTPException(status_code=404, detail="Run not found")
         events = load_run_events(run_dir)
         for ev in events:
@@ -1716,9 +1716,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
     @app.get("/api/runs/{run_id}/screenshots/{filename}")
     async def api_screenshot(run_id: str, filename: str, request: Request) -> FileResponse:
-        _resolve_user_context(request, state)
-        file_path = (Path(cfg.logging.runs_dir) / run_id / "screenshots" / filename).resolve()
-        root_path = (Path(cfg.logging.runs_dir) / run_id / "screenshots").resolve()
+        uid, _ = _resolve_user_context(request, state)
+        run_dir = Path(cfg.logging.runs_dir) / run_id
+        if not run_dir.exists() or get_run_owner(run_dir) != uid:
+            raise HTTPException(status_code=404, detail="Run not found")
+        file_path = (run_dir / "screenshots" / filename).resolve()
+        root_path = (run_dir / "screenshots").resolve()
         if not str(file_path).startswith(str(root_path)) or not file_path.exists():
             raise HTTPException(status_code=404, detail="Screenshot not found")
         return FileResponse(file_path, headers={"Cache-Control": "no-store"})
@@ -1757,6 +1760,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                     runs_root=run_cfg.logging.runs_dir,
                     task=req.task,
                     save_screenshots=run_cfg.logging.save_screenshots,
+                    user_id=uid,
                 )
                 ws.active_run_id = recorder.run_dir.name
                 runner = DesktopAgentRunner(

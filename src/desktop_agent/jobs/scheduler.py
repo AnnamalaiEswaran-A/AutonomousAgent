@@ -87,6 +87,7 @@ class FullDayJobHunter:
                         runs_root=self.base_config.logging.runs_dir,
                         task=f"[Job Hunter Cycle #{self.cycle_count}] {profile.keywords}",
                         save_screenshots=self.base_config.logging.save_screenshots,
+                        user_id=self.user_id,
                     )
                     self.active_run_id = recorder.run_dir.name
                     self.on_event(

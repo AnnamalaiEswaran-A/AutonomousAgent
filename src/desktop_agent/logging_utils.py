@@ -22,17 +22,25 @@ class RunRecorder:
     save_screenshots: bool = True
 
     @classmethod
-    def create(cls, runs_root: str | Path, task: str, save_screenshots: bool = True) -> "RunRecorder":
+    def create(
+        cls,
+        runs_root: str | Path,
+        task: str,
+        save_screenshots: bool = True,
+        user_id: Optional[str] = None,
+    ) -> "RunRecorder":
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         short_id = uuid.uuid4().hex[:6]
         run_dir = Path(runs_root) / f"{stamp}_{short_id}"
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "screenshots").mkdir(exist_ok=True)
-        meta = {
+        meta: dict[str, Any] = {
             "run_id": run_dir.name,
             "task": task,
             "created_at": _utc_now(),
         }
+        if user_id:
+            meta["user_id"] = user_id
         (run_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return cls(run_dir=run_dir, save_screenshots=save_screenshots)
 
@@ -74,7 +82,18 @@ class RunRecorder:
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
 
-def list_runs(runs_root: str | Path = "runs") -> list[dict[str, Any]]:
+def get_run_owner(run_dir: str | Path) -> str:
+    meta_path = Path(run_dir) / "meta.json"
+    if not meta_path.exists():
+        return "default"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        return str(meta.get("user_id") or "default")
+    except Exception:
+        return "default"
+
+
+def list_runs(runs_root: str | Path = "runs", user_id: Optional[str] = None) -> list[dict[str, Any]]:
     root = Path(runs_root)
     if not root.exists():
         return []
@@ -83,7 +102,12 @@ def list_runs(runs_root: str | Path = "runs") -> list[dict[str, Any]]:
         meta_path = child / "meta.json"
         if child.is_dir() and meta_path.exists():
             try:
-                runs.append(json.loads(meta_path.read_text(encoding="utf-8")))
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if user_id is not None:
+                    owner = str(meta.get("user_id") or "default")
+                    if owner != user_id:
+                        continue
+                runs.append(meta)
             except Exception:
                 continue
     return runs
