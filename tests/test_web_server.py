@@ -182,6 +182,12 @@ def test_job_hunter_live_frame_and_browser_lock_guards(tmp_path, monkeypatch):
     assert "remoteBrowserStatus" in dash_html
     assert "remoteTypeInput" not in dash_html
     assert "Open LinkedIn &amp; Naukri Browser" in dash_html
+    assert 'data-jtab="login"' in dash_html
+    assert "1. LinkedIn &amp; Naukri Login" in dash_html
+    assert "2A. Resume Upload" in dash_html
+    assert "2B. Job Preferences &amp; Experience" in dash_html
+    assert "2C. Referral Outreach Settings" in dash_html
+    assert "switchJobSection" in dash_html
 
     # /browser route requires login when multi-user enabled and loads cleanly when authenticated
     anon = TestClient(app)

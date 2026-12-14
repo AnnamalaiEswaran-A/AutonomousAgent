@@ -66,49 +66,74 @@ _DESKTOP_HTML = """<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Autonomous Desktop Agent</title>
   <style>
-    :root { --bg:#0b1020; --card:#131a2e; --border:#24304d; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --danger:#ef4444; --ok:#22c55e; }
-    * { box-sizing: border-box; font-family: "Segoe UI", system-ui, sans-serif; }
-    body { margin:0; background:var(--bg); color:var(--text); }
-    header { padding:16px 24px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
-    header h1 { margin:0; font-size:18px; color:var(--accent); }
+    :root { --bg:#080d1a; --card:#12192c; --card-alt:#0e1526; --border:#24304d; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --accent-2:#0284c7; --danger:#ef4444; --ok:#22c55e; }
+    * { box-sizing: border-box; font-family: "Inter", "Segoe UI", system-ui, sans-serif; }
+    body { margin:0; background:radial-gradient(circle at top right, #0f1b38 0%, var(--bg) 55%); color:var(--text); min-height:100vh; }
+    header { padding:14px 20px; border-bottom:1px solid var(--border); background:rgba(13, 19, 36, 0.85); backdrop-filter:blur(10px); position:sticky; top:0; z-index:20; display:flex; justify-content:space-between; align-items:center; gap:10px; }
+    header h1 { margin:0; font-size:17px; color:var(--accent); letter-spacing:-0.01em; }
     main { display:grid; grid-template-columns: 390px 1fr; gap:16px; padding:16px 24px; max-width:1440px; margin:0 auto; }
-    @media (max-width: 900px) { main { grid-template-columns: 1fr; padding:12px; } }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:16px; }
-    textarea, input, select { width:100%; background:#0b1020; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px 10px; margin-top:6px; margin-bottom:12px; }
-    button { border:none; border-radius:6px; padding:9px 14px; font-weight:600; cursor:pointer; color:#fff; background:#0284c7; }
-    button.danger { background:var(--danger); }
-    button.secondary { background:#334155; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; box-shadow:0 8px 24px rgba(2, 6, 23, 0.35); transition:border-color .22s ease, transform .22s ease, box-shadow .22s ease; }
+    .card:hover { border-color:#334873; }
+    .card-title { margin:0 0 4px 0; font-size:15px; color:#f8fafc; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+    .card-sub { margin:0 0 12px 0; font-size:12px; color:var(--muted); line-height:1.4; }
+    label { display:block; font-size:12px; color:#cbd5e1; font-weight:500; }
+    textarea, input, select { width:100%; background:#090f1e; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:9px 11px; margin-top:5px; margin-bottom:12px; transition:border-color .18s ease, box-shadow .18s ease; }
+    textarea:focus, input:focus, select:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(56, 189, 248, 0.14); }
+    button { border:none; border-radius:8px; padding:9px 14px; font-weight:600; cursor:pointer; color:#fff; background:linear-gradient(135deg, #0284c7, #0ea5e9); transition:transform .16s ease, opacity .16s ease, box-shadow .18s ease; }
+    button:hover { transform:translateY(-1px); box-shadow:0 6px 16px rgba(2, 132, 199, 0.28); }
+    button:active { transform:translateY(0); opacity:.92; }
+    button.danger { background:linear-gradient(135deg, #dc2626, #ef4444); }
+    button.secondary { background:#27344f; box-shadow:none; }
+    button.secondary:hover { background:#334366; box-shadow:none; }
     .row { display:flex; gap:8px; align-items:center; }
-    .log { max-height:420px; overflow:auto; font-family:Consolas, monospace; font-size:12px; background:#080c17; padding:10px; border-radius:6px; border:1px solid var(--border); }
+    .field-grid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; }
+    .log { max-height:420px; overflow:auto; font-family:Consolas, monospace; font-size:12px; background:#070b15; padding:10px; border-radius:8px; border:1px solid var(--border); }
     .log-item { padding:6px 0; border-bottom:1px solid #182238; word-break:break-word; }
     img.preview { width:100%; border-radius:8px; border:1px solid var(--border); margin-top:10px; background:#000; }
     .runs-list { max-height:200px; overflow:auto; font-size:13px; }
-    .run-row { padding:8px; border-bottom:1px solid var(--border); cursor:pointer; }
+    .run-row { padding:8px; border-bottom:1px solid var(--border); cursor:pointer; transition:background .15s ease; }
     .run-row:hover { background:#1a233d; }
-    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; background:#1e293b; color:var(--accent); }
-    .ask-box { display:none; background:#1e1b4b; border:1px solid #818cf8; border-radius:8px; padding:12px; margin-bottom:12px; }
+    .badge { display:inline-block; padding:3px 9px; border-radius:999px; font-size:11px; background:#1e293b; color:var(--accent); font-weight:600; }
+    .ask-box { display:none; background:#1e1b4b; border:1px solid #818cf8; border-radius:10px; padding:12px; margin-bottom:12px; animation:cardEnter .25s ease-out; }
     .ask-box h4 { margin:0 0 6px 0; color:#c7d2fe; }
     .qr-box { text-align:center; padding-top:6px; }
     .qr-url { font-size:11px; color:var(--muted); word-break:break-all; margin:8px 0; }
-    .tabs { display:flex; gap:8px; padding:10px 24px 0 24px; max-width:1440px; margin:0 auto; }
-    .tab-btn { background:#131a2e; border:1px solid var(--border); color:var(--muted); border-radius:8px 8px 0 0; padding:10px 16px; cursor:pointer; font-weight:600; }
-    .tab-btn.active { background:#0284c7; color:#fff; border-color:#0284c7; }
+    .tabs { display:flex; gap:8px; padding:12px 24px 0 24px; max-width:1440px; margin:0 auto; overflow-x:auto; }
+    .tab-btn { background:#131a2e; border:1px solid var(--border); color:var(--muted); border-radius:10px; padding:9px 16px; cursor:pointer; font-weight:600; white-space:nowrap; transition:all .2s ease; box-shadow:none; }
+    .tab-btn.active { background:linear-gradient(135deg, #0284c7, #0ea5e9); color:#fff; border-color:transparent; box-shadow:0 4px 14px rgba(14, 165, 233, 0.25); }
     .tab-panel { display:none; }
-    .tab-panel.active { display:grid; grid-template-columns: 390px 1fr; gap:16px; padding:16px 24px; max-width:1440px; margin:0 auto; }
-    @media (max-width: 900px) { .tab-panel.active { grid-template-columns: 1fr; padding:12px; } }
+    .tab-panel.active { display:grid; grid-template-columns: 410px 1fr; gap:16px; padding:14px 24px 28px 24px; max-width:1440px; margin:0 auto; animation:cardEnter .24s ease-out; }
+    .jobs-subnav { grid-column: 1 / -1; display:flex; gap:8px; overflow-x:auto; padding:6px; background:rgba(18, 25, 44, 0.9); border:1px solid var(--border); border-radius:12px; scrollbar-width:none; }
+    .jobs-subnav::-webkit-scrollbar { display:none; }
+    .jtab-btn { background:transparent; color:var(--muted); border:1px solid transparent; padding:8px 13px; border-radius:8px; font-size:12px; font-weight:600; white-space:nowrap; box-shadow:none; transition:all .2s cubic-bezier(.4,0,.2,1); }
+    .jtab-btn:hover { color:#fff; background:rgba(56, 189, 248, 0.08); transform:none; box-shadow:none; }
+    .jtab-btn.active { background:#0284c7; color:#fff; border-color:rgba(56, 189, 248, 0.4); box-shadow:0 3px 10px rgba(2, 132, 199, 0.3); }
+    .jsec-hidden { display:none !important; }
+    .jsec-enter { animation:cardEnter .28s cubic-bezier(.22,.61,.36,1); }
+    .step-next-row { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:10px; padding-top:10px; border-top:1px solid var(--border); }
+    @keyframes cardEnter { from { opacity:0; transform:translateY(10px) scale(0.992); } to { opacity:1; transform:translateY(0) scale(1); } }
     .kpi-grid { display:grid; grid-template-columns: repeat(5, 1fr); gap:10px; margin-bottom:14px; }
-    @media (max-width: 700px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
-    .remote-box { display:none; margin-top:12px; padding:12px; background:#0b1020; border:1px solid var(--accent); border-radius:8px; }
+    .remote-box { display:none; margin-top:12px; padding:12px; background:#090f1e; border:1px solid var(--accent); border-radius:10px; animation:cardEnter .22s ease-out; }
     .remote-frame { width:100%; border-radius:6px; border:1px solid var(--border); cursor:crosshair; display:block; }
-    .kpi { background:#0b1020; border:1px solid var(--border); border-radius:8px; padding:10px 12px; }
+    .kpi { background:#090f1e; border:1px solid var(--border); border-radius:10px; padding:10px 12px; transition:border-color .2s ease; }
     .kpi small { color:var(--muted); display:block; font-size:11px; }
     .kpi strong { font-size:20px; color:var(--accent); }
     table { width:100%; border-collapse:collapse; font-size:12px; }
     th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); vertical-align:top; }
     th { color:var(--muted); font-weight:600; }
     .chk-row { display:flex; flex-wrap:wrap; gap:10px; margin:6px 0 12px 0; font-size:13px; }
-    .chk-row label { display:flex; align-items:center; gap:5px; width:auto; margin:0; }
+    .chk-row label { display:flex; align-items:center; gap:6px; width:auto; margin:0; }
     .chk-row input { width:auto; margin:0; }
+    @media (max-width: 900px) {
+      header { padding:12px 14px; }
+      header h1 { font-size:15px; }
+      .tabs { padding:10px 12px 0 12px; }
+      .tab-panel.active { grid-template-columns: 1fr; padding:10px 12px 24px 12px; gap:12px; }
+      .jobs-subnav { position:sticky; top:56px; z-index:15; backdrop-filter:blur(10px); }
+      textarea, input, select { font-size:16px; min-height:42px; }
+      button { min-height:40px; }
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    }
   </style>
 </head>
 <body>
@@ -200,48 +225,96 @@ _DESKTOP_HTML = """<!DOCTYPE html>
   </div>
 
   <div id="panelJobs" class="tab-panel">
-    <div>
-      <section class="card">
-        <h3 style="margin-top:0">Resume & Job Profile</h3>
+    <div class="jobs-subnav" role="tablist" aria-label="Job Hunter Sections">
+      <button class="jtab-btn" data-jtab="login" onclick="switchJobSection('login')">1. Connect Login</button>
+      <button class="jtab-btn" data-jtab="profile" onclick="switchJobSection('profile')">2. Profile &amp; Resume</button>
+      <button class="jtab-btn" data-jtab="live" onclick="switchJobSection('live')">3. Hunter &amp; Live</button>
+      <button class="jtab-btn" data-jtab="tracker" onclick="switchJobSection('tracker')">4. Applied Tracker</button>
+      <button class="jtab-btn" data-jtab="all" onclick="switchJobSection('all')">All Cards</button>
+    </div>
+
+    <div id="jobsLeftCol">
+      <section class="card" data-jsec="login">
+        <h3 class="card-title">
+          <span>1. LinkedIn &amp; Naukri Login</span>
+          <span class="badge">Step 1</span>
+        </h3>
+        <p class="card-sub">Open the interactive browser to sign in directly on LinkedIn &amp; Naukri (your session stays saved privately).</p>
+        <div class="row" style="flex-wrap:wrap;">
+          <button onclick="startRemoteBrowser('both')" style="flex:1;min-width:190px;">Open LinkedIn &amp; Naukri Browser</button>
+        </div>
+        <div class="row" style="flex-wrap:wrap;margin-top:8px;">
+          <button class="secondary" style="font-size:12px;padding:7px 11px;flex:1;" onclick="startRemoteBrowser('linkedin')">LinkedIn Tab</button>
+          <button class="secondary" style="font-size:12px;padding:7px 11px;flex:1;" onclick="startRemoteBrowser('naukri')">Naukri Tab</button>
+          <button class="secondary" style="font-size:12px;padding:7px 11px;flex:1;" onclick="stopRemoteBrowser()">Save &amp; Close</button>
+        </div>
+        <div id="remoteBrowserBox" class="remote-box">
+          <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
+            <span id="remoteBrowserStatus" style="font-size:12px;color:var(--accent);word-break:break-all;">Opening browser window...</span>
+            <a href="/browser" target="LinkedInNaukriBrowser" style="font-size:12px;color:var(--accent);font-weight:600;text-decoration:none;">Open Browser Window ↗</a>
+          </div>
+          <iframe id="remoteBrowserVncFrame" src="about:blank" style="width:100%;height:540px;border:1px solid var(--border);border-radius:8px;background:#000;display:none;"></iframe>
+        </div>
+        <div class="step-next-row">
+          <span style="font-size:11px;color:var(--muted);">Signed in to both portals?</span>
+          <button class="secondary" style="font-size:12px;padding:7px 12px;" onclick="switchJobSection('profile')">Next: Profile &amp; Resume →</button>
+        </div>
+      </section>
+
+      <section class="card" data-jsec="profile">
+        <h3 class="card-title">
+          <span>2A. Resume Upload</span>
+          <span class="badge">Profile</span>
+        </h3>
+        <p class="card-sub">Upload your latest PDF/TXT resume for AI skill matching and form auto-fill.</p>
         <label>Upload Resume (PDF / TXT)</label>
-        <div class="row" style="margin-bottom:10px;">
-          <input id="resumeFile" type="file" accept=".pdf,.txt" style="margin:0;" />
+        <div class="row" style="margin-bottom:10px;flex-wrap:wrap;">
+          <input id="resumeFile" type="file" accept=".pdf,.txt" style="margin:0;flex:1;min-width:180px;" />
           <button class="secondary" onclick="uploadResume()">Upload</button>
         </div>
-        <label>Resume File Path (for portal upload)</label>
-        <input id="jobResumePath" placeholder="C:\\Users\\...\\Downloads\\Annamalai Resume.pdf" />
-        <div id="resumeStatus" style="font-size:11px;color:var(--muted);margin:-8px 0 10px 0;"></div>
+        <label>Saved Resume File Path</label>
+        <input id="jobResumePath" placeholder="Uploaded resume path or C:\\Users\\...\\Resume.pdf" />
+        <div id="resumeStatus" style="font-size:11px;color:var(--accent);margin:-6px 0 4px 0;"></div>
+      </section>
 
+      <section class="card" data-jsec="profile">
+        <h3 class="card-title">
+          <span>2B. Job Preferences &amp; Experience</span>
+          <span class="badge">Matching</span>
+        </h3>
+        <p class="card-sub">Used to score JDs, filter Naukri experience slider, and auto-fill applications.</p>
         <label>Skills / Target Keywords</label>
         <input id="jobKeywords" placeholder=".NET, C#, SQL, React, Vue.js" />
-        <div class="row">
-          <div style="flex:1"><label>Experience (yrs)</label><input id="jobExp" /></div>
-          <div style="flex:1"><label>Current CTC</label><input id="jobCurrentCtc" placeholder="e.g. 8" /></div>
-          <div style="flex:1"><label>Expected CTC</label><input id="jobCtc" /></div>
-          <div style="flex:1"><label>Notice (days)</label><input id="jobNotice" /></div>
+        <div class="field-grid">
+          <div><label>Experience (yrs)</label><input id="jobExp" /></div>
+          <div><label>Notice (days)</label><input id="jobNotice" /></div>
+          <div><label>Current CTC</label><input id="jobCurrentCtc" placeholder="e.g. 8" /></div>
+          <div><label>Expected CTC</label><input id="jobCtc" /></div>
+          <div><label>Location</label><input id="jobLocation" /></div>
+          <div><label>Posted Within (hrs)</label><input id="jobHours" type="number" /></div>
+          <div><label>Jobs / Cycle</label><input id="jobMaxCycle" type="number" /></div>
+          <div><label>Min Match (%)</label><input id="jobMinMatch" type="number" min="0" max="100" /></div>
         </div>
-        <label>Extra Profile / Auto-Fill Facts (optional)</label>
+        <label>Poll Every (min)</label>
+        <input id="jobInterval" type="number" />
+        <label>Extra Profile / Auto-Fill Facts</label>
         <input id="jobExtraFacts" placeholder="e.g. City: Chennai, Willing to relocate: Yes, B.E. CSE" />
         <div class="chk-row" style="margin-top:0;">
-          <label><input id="jobAutoFill" type="checkbox" checked /> Auto-fill all screening questions from profile & resume (don't pause to ask)</label>
+          <label><input id="jobAutoFill" type="checkbox" checked /> Auto-fill screening questions from profile &amp; resume</label>
         </div>
-        <div class="row">
-          <div style="flex:1"><label>Location</label><input id="jobLocation" /></div>
-          <div style="flex:1"><label>Posted Within (hrs)</label><input id="jobHours" type="number" /></div>
-        </div>
-        <div class="row">
-          <div style="flex:1"><label>Jobs / Cycle</label><input id="jobMaxCycle" type="number" /></div>
-          <div style="flex:1"><label>Min Match (%)</label><input id="jobMinMatch" type="number" min="0" max="100" /></div>
-          <div style="flex:1"><label>Poll Every (min)</label><input id="jobInterval" type="number" /></div>
-        </div>
-
         <label>Platforms</label>
         <div class="chk-row">
-          <label><input id="platLinkedin" type="checkbox" checked /> LinkedIn (Easy Apply only)</label>
-          <label><input id="platNaukri" type="checkbox" checked /> Naukri (Direct apply)</label>
+          <label><input id="platLinkedin" type="checkbox" checked /> LinkedIn (Easy Apply)</label>
+          <label><input id="platNaukri" type="checkbox" checked /> Naukri (Direct Apply)</label>
         </div>
+      </section>
 
-        <label>Referral Outreach Targets (per company)</label>
+      <section class="card" data-jsec="profile">
+        <h3 class="card-title">
+          <span>2C. Referral Outreach Settings</span>
+          <span class="badge">Referrals</span>
+        </h3>
+        <p class="card-sub">Automatically send personalized referral notes to employees at companies you apply to.</p>
         <div class="chk-row">
           <label><input id="refEnabled" type="checkbox" checked /> Auto-send Referrals</label>
           <label><input id="refHr" type="checkbox" checked /> HR / Recruiter</label>
@@ -252,38 +325,48 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         <input id="refPerCompany" type="number" />
         <label>Referral Note Template</label>
         <textarea id="refTemplate" rows="3"></textarea>
-
-        <div class="row" style="flex-wrap:wrap;">
+        <div class="step-next-row" style="flex-wrap:wrap;">
           <button class="secondary" onclick="saveJobProfile()">Save Profile</button>
-          <button onclick="startJobHunter(true)">Start Full-Day Hunter</button>
-          <button class="secondary" onclick="startJobHunter(false)">Run One Cycle</button>
-          <button class="danger" onclick="stopJobHunter()">Stop Hunter</button>
-        </div>
-
-        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
-        <label style="margin-top:0;">LinkedIn & Naukri Browser Login (opens browser tabs directly — no passwords entered here)</label>
-        <div class="row" style="flex-wrap:wrap;margin-top:6px;">
-          <button onclick="startRemoteBrowser('both')">Open LinkedIn &amp; Naukri Browser</button>
-          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="startRemoteBrowser('linkedin')">LinkedIn Tab</button>
-          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="startRemoteBrowser('naukri')">Naukri Tab</button>
-          <button class="secondary" style="font-size:12px;padding:7px 10px;" onclick="stopRemoteBrowser()">Save Session &amp; Close</button>
-        </div>
-        <div id="remoteBrowserBox" class="remote-box">
-          <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
-            <span id="remoteBrowserStatus" style="font-size:12px;color:var(--accent);word-break:break-all;">Opening browser window...</span>
-            <a href="/browser" target="LinkedInNaukriBrowser" style="font-size:12px;color:var(--accent);font-weight:600;text-decoration:none;">Open Browser Window ↗</a>
-          </div>
-          <iframe id="remoteBrowserVncFrame" src="about:blank" style="width:100%;height:560px;border:1px solid var(--border);border-radius:8px;background:#000;display:none;"></iframe>
+          <button onclick="saveJobProfile().then(()=>switchJobSection('live'))">Save &amp; Go to Run →</button>
         </div>
       </section>
     </div>
 
-    <div>
-      <section class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-          <h3 style="margin:0">Applied Jobs & Referral Tracker</h3>
+    <div id="jobsRightCol">
+      <section class="card" data-jsec="live">
+        <h3 class="card-title">
+          <span>3A. Automation Controls</span>
+          <span id="hunterStatusBadge" class="badge">Hunter Idle</span>
+        </h3>
+        <p class="card-sub">Runs in the cloud all day even after closing your mobile browser.</p>
+        <div class="row" style="flex-wrap:wrap;">
+          <button onclick="startJobHunter(true)" style="flex:1;min-width:150px;">Start Full-Day Hunter</button>
+          <button class="secondary" onclick="startJobHunter(false)">Run One Cycle</button>
+          <button class="danger" onclick="stopJobHunter()">Stop Hunter</button>
+        </div>
+        <div class="step-next-row">
+          <button class="secondary" style="font-size:12px;padding:6px 10px;" onclick="switchJobSection('profile')">← Edit Profile</button>
+          <button class="secondary" style="font-size:12px;padding:6px 10px;" onclick="switchJobSection('tracker')">View Applied Tracker →</button>
+        </div>
+      </section>
+
+      <section class="card" data-jsec="live">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
+          <h3 style="margin:0;font-size:15px;">Live Opened Browser Tab</h3>
+          <span id="hunterBrowserUrl" style="font-size:11px;color:var(--muted);word-break:break-all;">Idle (waiting for browser run)</span>
+        </div>
+        <img id="hunterScreenPreview" class="preview" style="display:none;margin-top:4px;" alt="Live Opened Browser Tab" />
+      </section>
+
+      <section class="card" data-jsec="live">
+        <h3 style="margin-top:0;font-size:15px;">Job Hunter Live Logs</h3>
+        <div id="hunterLog" class="log" style="max-height:260px;"></div>
+      </section>
+
+      <section class="card" data-jsec="tracker">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;">
+          <h3 style="margin:0;font-size:15px;">Applied Jobs &amp; Referral Tracker</h3>
           <div class="row">
-            <span id="hunterStatusBadge" class="badge">Hunter Idle</span>
             <button class="secondary" style="padding:6px 10px;font-size:12px;" onclick="loadJobTracker()">Refresh</button>
             <button class="secondary" style="padding:6px 10px;font-size:12px;" onclick="exportJobsCsv()">Export CSV</button>
           </div>
@@ -315,19 +398,6 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           </table>
         </div>
         <div id="hrContactsBox" style="margin-top:10px;font-size:12px;color:var(--muted);"></div>
-      </section>
-
-      <section class="card">
-        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;">
-          <h3 style="margin:0">Live Opened Browser Tab</h3>
-          <span id="hunterBrowserUrl" style="font-size:11px;color:var(--muted);word-break:break-all;">Idle (waiting for browser run)</span>
-        </div>
-        <img id="hunterScreenPreview" class="preview" style="display:none;margin-top:4px;" alt="Live Opened Browser Tab" />
-      </section>
-
-      <section class="card">
-        <h3 style="margin-top:0">Job Hunter Live Logs</h3>
-        <div id="hunterLog" class="log" style="max-height:240px;"></div>
       </section>
     </div>
   </div>
@@ -512,12 +582,41 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       navigator.clipboard?.writeText(document.getElementById('mobileUrlLink').href);
     }
 
+    let activeJobSec = window.innerWidth <= 900 ? 'login' : 'all';
+    function switchJobSection(sec) {
+      activeJobSec = sec;
+      document.querySelectorAll('.jtab-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.jtab === sec);
+      });
+      const cards = document.querySelectorAll('#panelJobs [data-jsec]');
+      cards.forEach(card => {
+        const show = sec === 'all' || card.dataset.jsec === sec;
+        card.classList.toggle('jsec-hidden', !show);
+        if (show) {
+          card.classList.remove('jsec-enter');
+          void card.offsetWidth;
+          card.classList.add('jsec-enter');
+        }
+      });
+      const leftCol = document.getElementById('jobsLeftCol');
+      const rightCol = document.getElementById('jobsRightCol');
+      if (leftCol) leftCol.style.display = Array.from(leftCol.querySelectorAll('[data-jsec]')).some(c => !c.classList.contains('jsec-hidden')) ? 'block' : 'none';
+      if (rightCol) rightCol.style.display = Array.from(rightCol.querySelectorAll('[data-jsec]')).some(c => !c.classList.contains('jsec-hidden')) ? 'block' : 'none';
+      const panel = document.getElementById('panelJobs');
+      if (panel) panel.style.gridTemplateColumns = (sec === 'all' && window.innerWidth > 900) ? '420px 1fr' : '1fr';
+      if (sec === 'tracker') loadJobTracker();
+    }
+
     function switchTab(tab) {
       document.getElementById('tabBtnAgent').classList.toggle('active', tab === 'agent');
       document.getElementById('tabBtnJobs').classList.toggle('active', tab === 'jobs');
       document.getElementById('panelAgent').classList.toggle('active', tab === 'agent');
       document.getElementById('panelJobs').classList.toggle('active', tab === 'jobs');
-      if (tab === 'jobs') { loadJobProfile(); loadJobTracker(); }
+      if (tab === 'jobs') {
+        loadJobProfile();
+        loadJobTracker();
+        switchJobSection(activeJobSec);
+      }
     }
 
     let cachedApps = [];
@@ -608,6 +707,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         body:JSON.stringify({ full_day: fullDay })
       });
       if (!res.ok) alert(await res.text());
+      else switchJobSection('live');
       loadJobTracker();
     }
 
@@ -712,7 +812,9 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     loadRuns();
     loadJobProfile();
     loadJobTracker();
-    if (new URLSearchParams(location.search).get('tab') === 'jobs') switchTab('jobs');
+    const urlTab = new URLSearchParams(location.search).get('tab');
+    if (urlTab === 'jobs' || window.innerWidth <= 900) switchTab('jobs');
+    else switchJobSection(activeJobSec);
   </script>
 </body>
 </html>
@@ -1182,7 +1284,7 @@ _LOGIN_HTML = """<!DOCTYPE html>
         errEl.style.display = 'block';
         return;
       }
-      const nextTab = window.innerWidth < 760 ? '/?tab=jobs' : '/';
+      const nextTab = window.innerWidth <= 900 ? '/?tab=jobs' : '/';
       location.href = nextTab;
     }
   </script>
@@ -1408,6 +1510,9 @@ class DashboardState:
 
     @property
     def mobile_url(self) -> str:
+        pub = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+        if pub:
+            return f"{pub}/mobile?token={self.pairing_token}"
         return f"http://{self.lan_ip}:{self.base_config.ui.web_port}/mobile?token={self.pairing_token}"
 
 
