@@ -68,11 +68,10 @@ _DESKTOP_HTML = """<!DOCTYPE html>
   <style>
     :root { --bg:#080d1a; --card:#12192c; --card-alt:#0e1526; --border:#24304d; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --accent-2:#0284c7; --danger:#ef4444; --ok:#22c55e; }
     * { box-sizing: border-box; font-family: "Inter", "Segoe UI", system-ui, sans-serif; }
-    body { margin:0; background:radial-gradient(circle at top right, #0f1b38 0%, var(--bg) 55%); color:var(--text); min-height:100vh; }
+    html, body { margin:0; max-width:100%; overflow-x:hidden; background:radial-gradient(circle at top right, #0f1b38 0%, var(--bg) 55%); color:var(--text); min-height:100vh; }
     header { padding:14px 20px; border-bottom:1px solid var(--border); background:rgba(13, 19, 36, 0.85); backdrop-filter:blur(10px); position:sticky; top:0; z-index:20; display:flex; justify-content:space-between; align-items:center; gap:10px; }
     header h1 { margin:0; font-size:17px; color:var(--accent); letter-spacing:-0.01em; }
     main { display:grid; grid-template-columns: 390px 1fr; gap:16px; padding:16px 24px; max-width:1440px; margin:0 auto; }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; box-shadow:0 8px 24px rgba(2, 6, 23, 0.35); transition:border-color .22s ease, transform .22s ease, box-shadow .22s ease; }
     .card:hover { border-color:#334873; }
     .card-title { margin:0 0 4px 0; font-size:15px; color:#f8fafc; display:flex; align-items:center; justify-content:space-between; gap:8px; }
     .card-sub { margin:0 0 12px 0; font-size:12px; color:var(--muted); line-height:1.4; }
@@ -102,7 +101,9 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     .tab-btn { background:#131a2e; border:1px solid var(--border); color:var(--muted); border-radius:10px; padding:9px 16px; cursor:pointer; font-weight:600; white-space:nowrap; transition:all .2s ease; box-shadow:none; }
     .tab-btn.active { background:linear-gradient(135deg, #0284c7, #0ea5e9); color:#fff; border-color:transparent; box-shadow:0 4px 14px rgba(14, 165, 233, 0.25); }
     .tab-panel { display:none; }
-    .tab-panel.active { display:grid; grid-template-columns: 410px 1fr; gap:16px; padding:14px 24px 28px 24px; max-width:1440px; margin:0 auto; animation:cardEnter .24s ease-out; }
+    .tab-panel.active { display:grid; grid-template-columns: 410px 1fr; gap:16px; padding:14px 24px 28px 24px; max-width:1440px; width:100%; margin:0 auto; animation:cardEnter .24s ease-out; }
+    .tab-panel.active > *, #jobsLeftCol, #jobsRightCol { min-width:0; max-width:100%; }
+    .card { width:100%; max-width:100%; min-width:0; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; box-shadow:0 8px 24px rgba(2, 6, 23, 0.35); transition:border-color .22s ease, transform .22s ease, box-shadow .22s ease; }
     .jobs-subnav { grid-column: 1 / -1; display:flex; gap:8px; overflow-x:auto; padding:6px; background:rgba(18, 25, 44, 0.9); border:1px solid var(--border); border-radius:12px; scrollbar-width:none; }
     .jobs-subnav::-webkit-scrollbar { display:none; }
     .jtab-btn { background:transparent; color:var(--muted); border:1px solid transparent; padding:8px 13px; border-radius:8px; font-size:12px; font-weight:600; white-space:nowrap; box-shadow:none; transition:all .2s cubic-bezier(.4,0,.2,1); }
@@ -118,7 +119,8 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     .kpi { background:#090f1e; border:1px solid var(--border); border-radius:10px; padding:10px 12px; transition:border-color .2s ease; }
     .kpi small { color:var(--muted); display:block; font-size:11px; }
     .kpi strong { font-size:20px; color:var(--accent); }
-    table { width:100%; border-collapse:collapse; font-size:12px; }
+    .table-scroll { width:100%; max-width:100%; max-height:340px; overflow:auto; -webkit-overflow-scrolling:touch; border:1px solid var(--border); border-radius:8px; }
+    .table-scroll table { width:100%; min-width:680px; border-collapse:collapse; font-size:12px; }
     th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); vertical-align:top; }
     th { color:var(--muted); font-weight:600; }
     .chk-row { display:flex; flex-wrap:wrap; gap:10px; margin:6px 0 12px 0; font-size:13px; }
@@ -132,7 +134,9 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       .jobs-subnav { position:sticky; top:56px; z-index:15; backdrop-filter:blur(10px); }
       textarea, input, select { font-size:16px; min-height:42px; }
       button { min-height:40px; }
-      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .kpi-grid .kpi:last-child { grid-column: 1 / -1; }
+      .card { padding:13px; }
     }
   </style>
 </head>
@@ -379,7 +383,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           <div class="kpi"><small>HR Emails Found</small><strong id="kpiHrEmails">0</strong></div>
         </div>
         <input id="trackerFilter" placeholder="Filter by company, job title, or HR email..." oninput="renderTrackerTable()" style="margin-top:0;" />
-        <div style="max-height:320px;overflow:auto;border:1px solid var(--border);border-radius:8px;">
+        <div class="table-scroll">
           <table>
             <thead>
               <tr>

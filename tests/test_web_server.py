@@ -188,6 +188,7 @@ def test_job_hunter_live_frame_and_browser_lock_guards(tmp_path, monkeypatch):
     assert "2B. Job Preferences &amp; Experience" in dash_html
     assert "2C. Referral Outreach Settings" in dash_html
     assert "switchJobSection" in dash_html
+    assert "table-scroll" in dash_html
 
     # /browser route requires login when multi-user enabled and loads cleanly when authenticated
     anon = TestClient(app)

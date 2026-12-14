@@ -163,12 +163,26 @@ _EXTRACT_MODAL_FIELDS_JS = r"""
 """
 
 
+_NAUKRI_DRAWER_SELECTOR = (
+    "div[class*='chatbot'], div.chatbot_Drawer, div[class*='apply-questions'], "
+    "div[class*='botDrawer'], div[class*='questionnaire'], "
+    "div[role='dialog']:has(input, button, textarea, label)"
+)
+
 _EXTRACT_NAUKRI_CHAT_JS = r"""
 () => {
-  const drawer = document.querySelector('div[class*="chatbot"], div.chatbot_Drawer, div[class*="apply-questions"], div[role="dialog"]');
+  const candidates = Array.from(document.querySelectorAll(
+    'div[class*="chatbot"], div.chatbot_Drawer, div[class*="apply-questions"], div[class*="botDrawer"], div[class*="questionnaire"], div[role="dialog"]'
+  ));
+  const isVisible = el => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return (el.offsetParent !== null || getComputedStyle(el).position === 'fixed') && r.width > 40 && r.height > 40;
+  };
+  const drawer = candidates.find(el => isVisible(el) && (el.innerText || '').trim().length > 0) || candidates.find(isVisible);
   if (!drawer) return null;
   const text = (drawer.innerText || '').trim();
-  const chips = Array.from(drawer.querySelectorAll('button, span[class*="chip"], label, li')).map(el => ({
+  const chips = Array.from(drawer.querySelectorAll('button, span[class*="chip"], div[class*="chip"], label, li, input[type="radio"] + label, input[type="checkbox"] + label')).map(el => ({
     tag: el.tagName.toLowerCase(),
     text: (el.innerText || '').trim()
   })).filter(x => x.text && x.text.length < 80);
@@ -1964,10 +1978,14 @@ Return STRICT JSON ONLY:
         """Fill the visible Naukri chatbot text/contenteditable box (never the hidden file uploader)."""
         sel = (
             "div[class*='chatbot'] [contenteditable='true']:visible, "
-            "div[class*='chatbot'] input[type='text']:visible, "
-            "div[class*='chatbot'] input[type='number']:visible, "
             "div[class*='chatbot'] input:not([type='hidden']):not([type='file']):not([type='radio']):not([type='checkbox']):visible, "
-            "div[class*='chatbot'] textarea:visible"
+            "div[class*='chatbot'] textarea:visible, "
+            "div[class*='apply-questions'] input:not([type='hidden']):not([type='file']):not([type='radio']):not([type='checkbox']):visible, "
+            "div[class*='apply-questions'] textarea:visible, "
+            "div[class*='botDrawer'] input:not([type='hidden']):not([type='file']):not([type='radio']):not([type='checkbox']):visible, "
+            "div[class*='questionnaire'] input:not([type='hidden']):not([type='file']):not([type='radio']):not([type='checkbox']):visible, "
+            "div[role='dialog'] input:not([type='hidden']):not([type='file']):not([type='radio']):not([type='checkbox']):visible, "
+            "div[role='dialog'] textarea:visible"
         )
         inp = job_page.locator(sel).first
         if inp.count() > 0:
@@ -1980,7 +1998,12 @@ Return STRICT JSON ONLY:
                 "div[class*='chatbot'] div[class*='sendMsg']:visible, "
                 "div[class*='chatbot'] button:has-text('Save'):visible, "
                 "div[class*='chatbot'] button:has-text('Send'):visible, "
-                "div[class*='chatbot'] button:has-text('Submit'):visible"
+                "div[class*='chatbot'] button:has-text('Submit'):visible, "
+                "div[class*='apply-questions'] button:has-text('Save'):visible, "
+                "div[class*='apply-questions'] button:has-text('Submit'):visible, "
+                "div[role='dialog'] button:has-text('Save'):visible, "
+                "div[role='dialog'] button:has-text('Submit'):visible, "
+                "div[role='dialog'] button:has-text('Next'):visible"
             ).first
             if send.count() > 0:
                 try:
@@ -2039,13 +2062,31 @@ Return ONLY JSON:
 {naukri_rules}
 - If already done/submitted, return {{"action": "done"}}"""
 
-            resp = self.llm.generate("Return strictly valid JSON only.", [ChatTurn(role="user", text=prompt)], [])
-            m = re.search(r"\{.*\}", (resp.text or "").strip(), re.DOTALL)
-            if not m:
-                break
+            dec: dict[str, Any] = {}
             try:
-                dec = json.loads(m.group(0))
-            except json.JSONDecodeError:
+                resp = self.llm.generate("Return strictly valid JSON only.", [ChatTurn(role="user", text=prompt)], [])
+                m = re.search(r"\{.*\}", (resp.text or "").strip(), re.DOTALL)
+                if m:
+                    dec = json.loads(m.group(0))
+            except Exception as exc:
+                self._log(f"Naukri chatbot AI fallback ({exc}) — answering from profile.")
+                chips = chat.get("chips") or []
+                txt_low = (chat.get("text") or "").lower()
+                if chat.get("inputs"):
+                    if "notice" in txt_low:
+                        dec = {"action": "fill", "text": str(self.profile.notice_period_days or "30")}
+                    elif "expected" in txt_low and any(k in txt_low for k in ("ctc", "salary")):
+                        dec = {"action": "fill", "text": str(self.profile.expected_ctc or "12")}
+                    elif "current" in txt_low and any(k in txt_low for k in ("ctc", "salary")):
+                        dec = {"action": "fill", "text": str(self.profile.current_ctc or "8")}
+                    else:
+                        dec = {"action": "fill", "text": str(self.profile.experience_years or "2")}
+                elif chips:
+                    yes_chip = next((c["text"] for c in chips if c["text"].strip().lower() in {"yes", "immediate", "0-15 days"}), chips[0]["text"])
+                    dec = {"action": "click_chip", "text": yes_chip}
+                else:
+                    break
+            if not dec:
                 break
 
             action = dec.get("action")
@@ -2058,13 +2099,21 @@ Return ONLY JSON:
                 self._fill_naukri_chat_input(job_page, ans)
             elif action == "click_chip":
                 txt = str(dec.get("text") or "")
-                chip = job_page.locator("div[class*='chatbot'] button:visible, div[class*='chatbot'] label:visible, div[class*='chatbot'] span:visible").filter(has_text=txt).first
+                chip = job_page.locator(
+                    "div[class*='chatbot'] button:visible, div[class*='chatbot'] label:visible, div[class*='chatbot'] span:visible, div[class*='chatbot'] div[class*='chip']:visible, "
+                    "div[class*='apply-questions'] button:visible, div[class*='apply-questions'] label:visible, "
+                    "div[role='dialog'] button:visible, div[role='dialog'] label:visible"
+                ).filter(has_text=txt).first
                 if chip.count() > 0:
                     try:
                         chip.click(timeout=4000)
                     except Exception:
                         pass
-                save = job_page.locator("div[class*='chatbot'] div[class*='sendMsg']:visible, div[class*='chatbot'] button:has-text('Save'):visible, div[class*='chatbot'] button:has-text('Submit'):visible").first
+                save = job_page.locator(
+                    "div[class*='chatbot'] div[class*='sendMsg']:visible, div[class*='chatbot'] button:has-text('Save'):visible, div[class*='chatbot'] button:has-text('Submit'):visible, "
+                    "div[class*='apply-questions'] button:has-text('Save'):visible, div[class*='apply-questions'] button:has-text('Submit'):visible, "
+                    "div[role='dialog'] button:has-text('Save'):visible, div[role='dialog'] button:has-text('Submit'):visible"
+                ).first
                 if save.count() > 0:
                     try:
                         save.click(timeout=4000)
@@ -2231,28 +2280,55 @@ Return ONLY JSON:
 
                 # Only check primary JD header Apply vs Company-Site button (NOT similar jobs sidebar)
                 ext_btn = job_page.locator("button#company-site-button, div[class*='jd-header'] button:has-text('Apply on company site')").first
-                apply_btn = job_page.locator("button#apply-button, div[class*='jd-header'] button:has-text('Apply'), button[class*='apply-button']").first
+                apply_btn = job_page.locator(
+                    "button#apply-button, "
+                    "div[class*='jd-header'] button:not(#company-site-button):has-text('Apply'):not(:has-text('company site')), "
+                    "button[class*='apply-button']:not(#company-site-button):not(:has-text('company site'))"
+                ).first
 
                 if apply_btn.count() == 0 or not apply_btn.is_visible():
                     if ext_btn.count() > 0 and ext_btn.is_visible():
                         self._log(f"Skipped Naukri external site job: {job_title} at {company}")
                     continue
 
-                if "already applied" in (apply_btn.inner_text() or "").lower():
+                btn_label = (apply_btn.inner_text() or "").lower()
+                if "already applied" in btn_label:
+                    continue
+                if "company site" in btn_label:
+                    self._log(f"Skipped Naukri external site job: {job_title} at {company}")
                     continue
 
+                pages_before = len(page.context.pages)
                 self._log(f"Clicking Naukri Apply: {job_title} at {company}")
                 apply_btn.click(timeout=5000)
-                self._human_pause(job_page, 1800, 2600)
+                try:
+                    job_page.wait_for_selector(_NAUKRI_DRAWER_SELECTOR, state="visible", timeout=3500)
+                except Exception:
+                    self._human_pause(job_page, 1400, 2200)
                 self._emit_live_frame(job_page)
 
-                # If clicking Apply opened an external company URL, skip cleanly
-                if "naukri.com" not in job_page.url.lower():
+                if len(page.context.pages) > pages_before:
+                    new_tab = page.context.pages[-1]
+                    try:
+                        new_tab.wait_for_load_state("domcontentloaded", timeout=8000)
+                    except Exception:
+                        pass
+                    if "naukri.com" not in (new_tab.url or "").lower():
+                        self._log(f"Skipped Naukri external redirect tab: {job_title} at {company}")
+                        try:
+                            new_tab.close()
+                        except Exception:
+                            pass
+                        continue
+                    job_page = new_tab
+
+                has_drawer = job_page.locator(_NAUKRI_DRAWER_SELECTOR).count() > 0
+                if not has_drawer and "naukri.com" not in (job_page.url or "").lower():
                     self._log(f"Skipped Naukri external redirect: {job_title} at {company}")
                     continue
 
                 applied_ok = False
-                if job_page.locator("div[class*='chatbot'], div.chatbot_Drawer, div[class*='apply-questions']").count() > 0:
+                if has_drawer:
                     applied_ok = self._handle_naukri_chatbot(job_page, job_title, company)
                 else:
                     body_txt = (job_page.inner_text("body") or "").lower()
