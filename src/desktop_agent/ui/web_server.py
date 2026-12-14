@@ -112,6 +112,15 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     .jsec-hidden { display:none !important; }
     .jsec-enter { animation:cardEnter .28s cubic-bezier(.22,.61,.36,1); }
     .step-next-row { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:10px; padding-top:10px; border-top:1px solid var(--border); }
+    .split-live { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1.15fr); gap:14px; align-items:stretch; }
+    .split-pane { display:flex; flex-direction:column; min-width:0; background:#090f1e; border:1px solid var(--border); border-radius:10px; padding:12px; }
+    .split-pane .log { flex:1; max-height:360px; }
+    .split-pane img.preview { margin-top:6px; max-height:360px; object-fit:contain; cursor:zoom-in; }
+    .fs-overlay { display:none; position:fixed; inset:0; z-index:9999; background:rgba(2, 6, 23, 0.96); backdrop-filter:blur(6px); flex-direction:column; padding:14px; }
+    .fs-overlay.open { display:flex; animation:cardEnter .2s ease-out; }
+    .fs-bar { display:flex; justify-content:space-between; align-items:center; gap:10px; padding-bottom:10px; border-bottom:1px solid var(--border); }
+    .fs-body { flex:1; display:flex; align-items:center; justify-content:center; overflow:auto; padding-top:10px; }
+    .fs-body img { max-width:98vw; max-height:86vh; object-fit:contain; border-radius:8px; border:1px solid var(--border); background:#000; }
     @keyframes cardEnter { from { opacity:0; transform:translateY(10px) scale(0.992); } to { opacity:1; transform:translateY(0) scale(1); } }
     .kpi-grid { display:grid; grid-template-columns: repeat(5, 1fr); gap:10px; margin-bottom:14px; }
     .remote-box { display:none; margin-top:12px; padding:12px; background:#090f1e; border:1px solid var(--accent); border-radius:10px; animation:cardEnter .22s ease-out; }
@@ -136,6 +145,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       button { min-height:40px; }
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .kpi-grid .kpi:last-child { grid-column: 1 / -1; }
+      .split-live { grid-template-columns: 1fr; }
       .card { padding:13px; }
     }
   </style>
@@ -217,14 +227,25 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     </div>
 
     <section class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;">
         <h3 style="margin:0">Live Execution & Screen</h3>
-        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;margin:0;width:auto;">
-          <input id="rawToggle" type="checkbox" style="width:auto;margin:0;" /> Show raw JSON
-        </label>
+        <div class="row">
+          <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;margin:0;width:auto;">
+            <input id="rawToggle" type="checkbox" style="width:auto;margin:0;" /> Show raw JSON
+          </label>
+          <button class="secondary" style="font-size:12px;padding:6px 10px;" onclick="openFullscreenPreview('screenPreview', 'Desktop Agent Live Screen')">View Full Screen</button>
+        </div>
       </div>
-      <div id="liveLog" class="log"></div>
-      <img id="screenPreview" class="preview" style="display:none" alt="Live screenshot preview" />
+      <div class="split-live">
+        <div class="split-pane">
+          <strong style="font-size:12px;color:#cbd5e1;margin-bottom:6px;">Live Logs</strong>
+          <div id="liveLog" class="log"></div>
+        </div>
+        <div class="split-pane">
+          <strong style="font-size:12px;color:#cbd5e1;margin-bottom:4px;">Live Screen Preview</strong>
+          <img id="screenPreview" class="preview" style="display:none" alt="Live screenshot preview" onclick="openFullscreenPreview('screenPreview', 'Desktop Agent Live Screen')" />
+        </div>
+      </div>
     </section>
   </div>
 
@@ -355,16 +376,22 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       </section>
 
       <section class="card" data-jsec="live">
-        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
-          <h3 style="margin:0;font-size:15px;">Live Opened Browser Tab</h3>
-          <span id="hunterBrowserUrl" style="font-size:11px;color:var(--muted);word-break:break-all;">Idle (waiting for browser run)</span>
+        <div class="split-live">
+          <div class="split-pane">
+            <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <h3 style="margin:0;font-size:15px;">3B. Job Hunter Live Logs</h3>
+            </div>
+            <div id="hunterLog" class="log" style="max-height:360px;"></div>
+          </div>
+          <div class="split-pane">
+            <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
+              <h3 style="margin:0;font-size:15px;">3C. Live Opened Browser Window</h3>
+              <button class="secondary" style="font-size:11px;padding:5px 10px;" onclick="openFullscreenPreview('hunterScreenPreview', 'Live Opened Browser Tab')">View Full Screen</button>
+            </div>
+            <span id="hunterBrowserUrl" style="font-size:11px;color:var(--muted);word-break:break-all;margin-bottom:6px;">Idle (waiting for browser run)</span>
+            <img id="hunterScreenPreview" class="preview" style="display:none;margin-top:4px;" alt="Live Opened Browser Tab" onclick="openFullscreenPreview('hunterScreenPreview', 'Live Opened Browser Tab')" />
+          </div>
         </div>
-        <img id="hunterScreenPreview" class="preview" style="display:none;margin-top:4px;" alt="Live Opened Browser Tab" />
-      </section>
-
-      <section class="card" data-jsec="live">
-        <h3 style="margin-top:0;font-size:15px;">Job Hunter Live Logs</h3>
-        <div id="hunterLog" class="log" style="max-height:260px;"></div>
       </section>
 
       <section class="card" data-jsec="tracker">
@@ -442,8 +469,10 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         if (hunterUrlEl) hunterUrlEl.textContent = 'Launching browser...';
       } else if (msg.type === 'live_frame') {
         if (msg.screenshot && msg.run_id && hunterImgEl) {
+          const liveSrc = `/api/runs/${msg.run_id}/${msg.screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
           hunterImgEl.style.display = 'block';
-          hunterImgEl.src = `/api/runs/${msg.run_id}/${msg.screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
+          hunterImgEl.src = liveSrc;
+          syncFullscreen('hunterScreenPreview', liveSrc, msg.url || msg.title || '');
         }
         if (hunterUrlEl && (msg.url || msg.title)) {
           hunterUrlEl.textContent = msg.url || msg.title;
@@ -454,9 +483,11 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           const srcUrl = `/api/runs/${msg.run_id}/${msg.screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
           imgEl.style.display = 'block';
           imgEl.src = srcUrl;
+          syncFullscreen('screenPreview', srcUrl, msg.url || '');
           if (hunterImgEl) {
             hunterImgEl.style.display = 'block';
             hunterImgEl.src = srcUrl;
+            syncFullscreen('hunterScreenPreview', srcUrl, msg.url || '');
           }
         }
         if (hunterUrlEl && msg.url) {
@@ -511,9 +542,11 @@ _DESKTOP_HTML = """<!DOCTYPE html>
             const syncSrc = `${msg.latest_screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
             imgEl.style.display = 'block';
             imgEl.src = syncSrc;
+            syncFullscreen('screenPreview', syncSrc, msg.latest_browser_url || '');
             if (hunterImgEl) {
               hunterImgEl.style.display = 'block';
               hunterImgEl.src = syncSrc;
+              syncFullscreen('hunterScreenPreview', syncSrc, msg.latest_browser_url || '');
             }
           }
           if (hunterUrlEl && msg.latest_browser_url) {
@@ -817,6 +850,39 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       document.getElementById('remoteBrowserBox').style.display = 'none';
     }
 
+    let fsSourceId = null;
+    function openFullscreenPreview(elId, title) {
+      const srcEl = document.getElementById(elId);
+      if (!srcEl || !srcEl.src || srcEl.style.display === 'none') {
+        return alert('No live browser screenshot available yet. Start a run first.');
+      }
+      fsSourceId = elId;
+      document.getElementById('fsTitle').textContent = title || 'Live Browser Window';
+      document.getElementById('fsUrl').textContent = (elId === 'hunterScreenPreview' && hunterUrlEl) ? hunterUrlEl.textContent : '';
+      document.getElementById('fsPreviewImg').src = srcEl.src;
+      const overlay = document.getElementById('fsOverlay');
+      overlay.classList.add('open');
+      try { overlay.requestFullscreen?.(); } catch {}
+    }
+
+    function syncFullscreen(elId, src, urlText) {
+      if (fsSourceId !== elId) return;
+      const overlay = document.getElementById('fsOverlay');
+      if (!overlay || !overlay.classList.contains('open')) return;
+      document.getElementById('fsPreviewImg').src = src;
+      if (urlText) document.getElementById('fsUrl').textContent = urlText;
+    }
+
+    function closeFullscreenPreview() {
+      fsSourceId = null;
+      const overlay = document.getElementById('fsOverlay');
+      overlay.classList.remove('open');
+      if (document.fullscreenElement) {
+        try { document.exitFullscreen?.(); } catch {}
+      }
+    }
+    window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeFullscreenPreview(); });
+
     connectWS();
     loadRuns();
     loadJobProfile();
@@ -825,6 +891,18 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     if (urlTab === 'jobs' || window.innerWidth <= 900) switchTab('jobs');
     else switchJobSection(activeJobSec);
   </script>
+  <div id="fsOverlay" class="fs-overlay" onclick="if(event.target===this) closeFullscreenPreview()">
+    <div class="fs-bar">
+      <div style="min-width:0;flex:1;">
+        <strong id="fsTitle" style="color:var(--accent);font-size:14px;display:block;">Live Browser Window</strong>
+        <span id="fsUrl" style="font-size:11px;color:var(--muted);word-break:break-all;"></span>
+      </div>
+      <button class="danger" style="padding:7px 14px;font-size:12px;" onclick="closeFullscreenPreview()">Exit Full Screen ✕</button>
+    </div>
+    <div class="fs-body">
+      <img id="fsPreviewImg" alt="Full Screen Preview" />
+    </div>
+  </div>
 </body>
 </html>
 """
