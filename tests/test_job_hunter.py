@@ -954,3 +954,64 @@ def test_cleanup_stale_profile_locks_handles_docker_hostname_change(tmp_path, mo
     assert not lock.exists()
     assert not cookie.exists()
     assert not sock.exists()
+
+
+def test_select_radio_option_verifies_checked_and_falls_back(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="{}")
+
+    db = JobTrackerDB(tmp_path / "radio.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Radio fallback")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(),
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "Yes",
+        profile_dir=tmp_path / "pw_rad",
+    )
+
+    checked_state = {"val": False}
+    radio_loc = MagicMock()
+    radio_loc.count.return_value = 1
+    radio_loc.is_checked.side_effect = lambda: checked_state["val"]
+    # check() and label click fail to check the radio, but Space sets it
+    lbl_loc = MagicMock()
+    lbl_loc.count.return_value = 1
+
+    fake_page = MagicMock()
+    fake_page.keyboard.press.side_effect = lambda key: checked_state.__setitem__("val", key == "Space")
+
+    modal = MagicMock()
+    def modal_locator(sel):
+        m = MagicMock()
+        if 'input[type="radio"]' in sel:
+            m.first = radio_loc
+        elif 'label[for=' in sel:
+            m.first = lbl_loc
+        return m
+    modal.locator.side_effect = modal_locator
+
+    field = {
+        "id": "fs_0",
+        "kind": "radio",
+        "label": "Do you have at least 4 years of professional experience?",
+        "options": ["Yes", "No"],
+        "optionItems": [
+            {"text": "Yes", "elId": "radio-yes", "name": "q1", "value": "Yes"},
+            {"text": "No", "elId": "radio-no", "name": "q1", "value": "No"},
+        ],
+        "fsIdx": 0,
+    }
+    assert hunter._select_radio_option(fake_page, modal, field, "Yes") is True
+    assert checked_state["val"] is True
+    fake_page.keyboard.press.assert_called_with("Space")

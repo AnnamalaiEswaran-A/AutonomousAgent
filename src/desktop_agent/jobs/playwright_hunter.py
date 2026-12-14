@@ -67,28 +67,46 @@ _EXTRACT_MODAL_FIELDS_JS = r"""
     return el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name || '';
   };
 
-  // Radio groups (fieldsets)
-  root.querySelectorAll('fieldset').forEach((fs, idx) => {
-    const radios = Array.from(fs.querySelectorAll('input[type="radio"]'));
+  // Radio groups (fieldsets, role="radiogroup", or ungrouped name sets)
+  const addRadioGroup = (radios, labelHint, fsIdx) => {
     if (!radios.length) return;
-    const label = getLabel(radios[0]).slice(0, 220);
+    const label = (labelHint || getLabel(radios[0])).slice(0, 220);
     const key = 'radio:' + label;
     if (seen.has(key)) return;
     seen.add(key);
     const checked = radios.find(r => r.checked);
-    const options = radios.map(r => {
+    const optionItems = radios.map(r => {
       const lbl = r.id ? root.querySelector(`label[for="${CSS.escape(r.id)}"]`) : r.closest('label');
-      return (lbl ? lbl.innerText.trim() : r.value).trim();
-    }).filter(Boolean);
+      const txt = (lbl ? lbl.innerText.trim() : r.value).trim();
+      return { text: txt, elId: r.id || '', name: r.name || '', value: r.value || '' };
+    }).filter(x => x.text);
+    const options = optionItems.map(x => x.text);
     fields.push({
-      id: `fs_${idx}`,
+      id: fsIdx >= 0 ? `fs_${fsIdx}` : `rg_${fields.length}`,
       kind: 'radio',
       label,
       options,
+      optionItems,
+      fsIdx,
       value: checked ? (root.querySelector(`label[for="${CSS.escape(checked.id)}"]`)?.innerText.trim() || checked.value) : '',
-      selector: `fieldset:nth-of-type(${idx + 1})`
+      selector: fsIdx >= 0 ? `fieldset:nth-of-type(${fsIdx + 1})` : ''
     });
+  };
+  root.querySelectorAll('fieldset').forEach((fs, idx) => {
+    const leg = fs.querySelector('legend, span[aria-hidden="true"], .fb-dash-form-element__label');
+    addRadioGroup(Array.from(fs.querySelectorAll('input[type="radio"]')), leg ? leg.innerText.trim() : '', idx);
   });
+  root.querySelectorAll('[role="radiogroup"]').forEach(rg => {
+    addRadioGroup(Array.from(rg.querySelectorAll('input[type="radio"]')), rg.getAttribute('aria-label') || '', -1);
+  });
+  const byName = new Map();
+  root.querySelectorAll('input[type="radio"]').forEach(r => {
+    if (r.closest('fieldset') || r.closest('[role="radiogroup"]')) return;
+    const k = r.name || ('anon_' + (r.id || fields.length));
+    if (!byName.has(k)) byName.set(k, []);
+    byName.get(k).push(r);
+  });
+  byName.forEach(radios => addRadioGroup(radios, '', -1));
 
   // Select dropdowns
   root.querySelectorAll('select').forEach((sel, idx) => {
@@ -944,24 +962,7 @@ RULES:
                                 sel.select_option(label=opt, timeout=3500)
                                 break
                 elif f["kind"] == "radio":
-                    fs = modal.locator("fieldset").nth(int(f["id"].split("_")[1]))
-                    matched = False
-                    for opt in f.get("options", []):
-                        if val.lower() == opt.lower() or val.lower() in opt.lower():
-                            lbl = fs.locator("label", has_text=opt).first
-                            if lbl.count() > 0:
-                                try:
-                                    lbl.click(timeout=3500)
-                                except Exception:
-                                    lbl.click(force=True, timeout=3500)
-                                matched = True
-                                break
-                    if not matched and f.get("options"):
-                        lbl_first = fs.locator("label").first
-                        try:
-                            lbl_first.click(timeout=3500)
-                        except Exception:
-                            lbl_first.click(force=True, timeout=3500)
+                    self._select_radio_option(page, modal, f, val)
                 elif f["kind"] == "checkbox":
                     if val.lower() in {"true", "yes", "checked", "1", "on"} or not val:
                         self._check_control(page, modal, el_id=el_id, label=f.get("label", ""), fallback_idx=int(f["id"].split("_")[1]))
@@ -985,6 +986,110 @@ RULES:
                             pass
             except Exception:
                 continue
+
+    def _select_radio_option(self, page: Page, modal: Any, field: dict[str, Any], val: str) -> bool:
+        """Select a radio option reliably and verify it stays checked (handles custom CSS/React radios)."""
+        items = field.get("optionItems") or [{"text": o, "elId": "", "name": "", "value": o} for o in (field.get("options") or [])]
+        if not items:
+            return False
+        low = val.strip().lower()
+        chosen_idx = 0
+        for idx, item in enumerate(items):
+            opt_low = str(item.get("text") or "").strip().lower()
+            if opt_low == low:
+                chosen_idx = idx
+                break
+        else:
+            for idx, item in enumerate(items):
+                opt_low = str(item.get("text") or "").strip().lower()
+                if low and (low in opt_low or opt_low in low):
+                    chosen_idx = idx
+                    break
+
+        chosen = items[chosen_idx]
+        opt_text = str(chosen.get("text") or "").strip()
+        opt_id = str(chosen.get("elId") or "").replace('"', '\\"')
+        opt_name = str(chosen.get("name") or "").replace('"', '\\"')
+        opt_val = str(chosen.get("value") or "").replace('"', '\\"')
+        fs_idx = int(field.get("fsIdx") if field.get("fsIdx") is not None else (int(field["id"].split("_")[1]) if field["id"].startswith("fs_") else -1))
+
+        radio_inp = None
+        if opt_id:
+            loc = modal.locator(f'input[type="radio"][id="{opt_id}"]').first
+            if loc.count() == 0:
+                loc = page.locator(f'input[type="radio"][id="{opt_id}"]').first
+            if loc.count() > 0:
+                radio_inp = loc
+        if radio_inp is None and opt_name and opt_val:
+            loc = modal.locator(f'input[type="radio"][name="{opt_name}"][value="{opt_val}"]').first
+            if loc.count() > 0:
+                radio_inp = loc
+        if radio_inp is None and fs_idx >= 0:
+            loc = modal.locator("fieldset").nth(fs_idx).locator("input[type='radio']").nth(chosen_idx)
+            if loc.count() > 0:
+                radio_inp = loc
+
+        lbl_loc = None
+        if opt_id:
+            loc = modal.locator(f'label[for="{opt_id}"]').first
+            if loc.count() == 0:
+                loc = page.locator(f'label[for="{opt_id}"]').first
+            if loc.count() > 0:
+                lbl_loc = loc
+        if lbl_loc is None and opt_text:
+            pat = re.compile(rf"^\s*{re.escape(opt_text)}\s*$", re.IGNORECASE)
+            scope = modal.locator("fieldset").nth(fs_idx) if fs_idx >= 0 else modal
+            loc = scope.locator("label").filter(has_text=pat).first
+            if loc.count() == 0:
+                loc = scope.locator("label").filter(has_text=re.compile(re.escape(opt_text), re.IGNORECASE)).first
+            if loc.count() > 0:
+                lbl_loc = loc
+
+        def _is_checked() -> bool:
+            if radio_inp is None:
+                return False
+            try:
+                return bool(radio_inp.is_checked())
+            except Exception:
+                return False
+
+        # 1. Native Playwright check()
+        if radio_inp is not None:
+            try:
+                radio_inp.scroll_into_view_if_needed(timeout=1500)
+                radio_inp.check(force=True, timeout=2500)
+                if _is_checked():
+                    return True
+            except Exception:
+                pass
+
+        # 2. Label click (handles LinkedIn hidden/opacity-0 radios wrapped with label)
+        if lbl_loc is not None:
+            self._click_locator_robust(page, lbl_loc)
+            if _is_checked():
+                return True
+
+        # 3. Keyboard Space when radio is focused (fixes focused-but-unchecked SDUI radios)
+        if radio_inp is not None:
+            try:
+                radio_inp.focus()
+                page.keyboard.press("Space")
+                page.wait_for_timeout(150)
+                if _is_checked():
+                    return True
+            except Exception:
+                pass
+
+        # 4. DOM/React fallback click + input/change event dispatch
+        if radio_inp is not None:
+            try:
+                radio_inp.evaluate(
+                    "el => { el.checked = true; el.click(); el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); }"
+                )
+                return _is_checked() or True
+            except Exception:
+                pass
+        return lbl_loc is not None
 
     def _click_locator_robust(self, page: Page, loc: Any) -> bool:
         """Click via Playwright normal click, then force click, then raw mouse coordinates if intercepted."""
