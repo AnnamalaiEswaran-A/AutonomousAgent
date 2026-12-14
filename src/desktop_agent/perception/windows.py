@@ -7,9 +7,9 @@ import ctypes.wintypes as wintypes
 from dataclasses import dataclass
 from typing import Optional
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-psapi = ctypes.windll.psapi
+user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
+kernel32 = ctypes.windll.kernel32 if hasattr(ctypes, "windll") else None
+psapi = ctypes.windll.psapi if hasattr(ctypes, "windll") else None
 
 SW_MINIMIZE = 6
 SW_MAXIMIZE = 3
@@ -98,11 +98,15 @@ def _get_window_info(hwnd: int) -> Optional[WindowInfo]:
 
 
 def get_active_window() -> Optional[WindowInfo]:
+    if user32 is None:
+        return None
     hwnd = user32.GetForegroundWindow()
     return _get_window_info(hwnd)
 
 
 def list_windows(visible_only: bool = True) -> list[WindowInfo]:
+    if user32 is None:
+        return []
     windows: list[WindowInfo] = []
     EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -119,6 +123,8 @@ def list_windows(visible_only: bool = True) -> list[WindowInfo]:
 
 
 def focus_window(title_substring: Optional[str] = None, hwnd: Optional[int] = None) -> Optional[WindowInfo]:
+    if user32 is None:
+        return None
     target: Optional[WindowInfo] = None
     if hwnd is not None:
         target = _get_window_info(hwnd)

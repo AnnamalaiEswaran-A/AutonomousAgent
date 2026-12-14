@@ -6,7 +6,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import time
 
-user32 = ctypes.windll.user32
+user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
@@ -128,6 +128,8 @@ EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B
 
 
 def get_cursor_pos() -> tuple[int, int] | None:
+    if user32 is None:
+        return None
     pt = wintypes.POINT()
     if not user32.GetCursorPos(ctypes.byref(pt)):
         return None
@@ -135,11 +137,15 @@ def get_cursor_pos() -> tuple[int, int] | None:
 
 
 def _send_input(*inputs: INPUT) -> None:
+    if user32 is None:
+        raise RuntimeError("Win32 SendInput is only supported on Windows.")
     arr = (INPUT * len(inputs))(*inputs)
     user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
 
 
 def _to_absolute_virtual(x: int, y: int) -> tuple[int, int]:
+    if user32 is None:
+        return int(x), int(y)
     vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
     vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
     vw = max(1, user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))

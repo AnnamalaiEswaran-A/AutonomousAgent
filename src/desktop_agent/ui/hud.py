@@ -5,12 +5,15 @@ from __future__ import annotations
 import ctypes
 import queue
 import threading
-import tkinter as tk
+try:
+    import tkinter as tk
+except Exception:
+    tk = None  # type: ignore[assignment]
 from typing import Optional
 
 from desktop_agent.core.safety import SafetyController
 
-user32 = ctypes.windll.user32
+user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
 GWL_EXSTYLE = -20
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080
@@ -27,7 +30,7 @@ class StatusHUD:
         self._closed = threading.Event()
 
     def start(self) -> None:
-        if self._thread is not None:
+        if tk is None or self._thread is not None:
             return
         self._thread = threading.Thread(target=self._run_tk, daemon=True, name="status-hud")
         self._thread.start()

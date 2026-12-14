@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 from desktop_agent.actions.input_ctrl import get_cursor_pos
 from desktop_agent.config import AgentConfig, SafetyConfig
 
-user32 = ctypes.windll.user32
+user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
 
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -132,7 +132,7 @@ class SafetyController:
         self._hotkey_tid: Optional[int] = None
 
     def start_hotkey_listener(self) -> None:
-        if self._hotkey_thread is not None:
+        if user32 is None or not hasattr(ctypes, "windll") or self._hotkey_thread is not None:
             return
         mods, vk = _parse_hotkey(self.safety_cfg.kill_hotkey)
 
