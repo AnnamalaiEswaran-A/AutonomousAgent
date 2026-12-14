@@ -896,3 +896,38 @@ def test_naukri_experience_filter_url_and_slider_fallback(tmp_path):
     handle_loc.inner_text.return_value = "2"
     hunter._apply_naukri_experience_slider(fake_page, 2)
     fake_page.mouse.click.assert_not_called()
+
+
+def test_resolve_field_answers_falls_back_on_llm_auth_error(tmp_path):
+    import threading
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _AuthFailLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            raise RuntimeError("Error code: 401 - Invalid bearer token")
+
+    db = JobTrackerDB(tmp_path / "fallback.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Auth fail fallback")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(experience_years="2", expected_ctc="10 LPA", notice_period_days="15", locations="Chennai"),
+        tracker=db,
+        llm=_AuthFailLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_fb",
+    )
+    fields = [
+        {"id": "inp_0", "kind": "number", "label": "Years of experience in .NET?", "value": "", "options": []},
+        {"id": "inp_1", "kind": "text", "label": "Expected CTC", "value": "", "options": []},
+        {"id": "rad_0", "kind": "radio", "label": "Are you willing to relocate?", "value": "", "options": ["No", "Yes"]},
+        {"id": "chk_0", "kind": "checkbox", "label": "Accept terms", "value": "", "options": ["checked"]},
+    ]
+    ans = hunter._resolve_field_answers(fields)
+    assert ans["inp_0"] == "2"
+    assert ans["inp_1"] == "10 LPA"
+    assert ans["rad_0"] == "Yes"
+    assert ans["chk_0"] == "checked"

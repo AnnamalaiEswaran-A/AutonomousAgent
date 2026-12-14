@@ -788,12 +788,40 @@ RULES:
   ]
 }}"""
 
-        resp = self.llm.generate(
-            "Return strictly valid JSON only. No markdown fences.",
-            [ChatTurn(role="user", text=prompt)],
-            [],
-        )
-        raw = (resp.text or "").strip()
+        try:
+            resp = self.llm.generate(
+                "Return strictly valid JSON only. No markdown fences.",
+                [ChatTurn(role="user", text=prompt)],
+                [],
+            )
+            raw = (resp.text or "").strip()
+        except Exception as exc:
+            self._log(f"Form auto-fill AI unavailable ({exc}) — using profile/deterministic fallback.")
+            exp_val = str(_parse_user_experience(self.profile.experience_years) or self.profile.experience_years or "2").rstrip(".0") or "2"
+            for f in remaining:
+                lbl = (f.get("label") or "").lower()
+                kind = f.get("kind") or "text"
+                opts = f.get("options") or []
+                if kind == "checkbox":
+                    resolved[f["id"]] = "checked"
+                elif kind == "radio" and opts:
+                    yes_opt = next((o for o in opts if o.strip().lower() in {"yes", "true", "agree"}), opts[0])
+                    resolved[f["id"]] = yes_opt
+                elif kind == "select" and opts:
+                    non_empty = [o for o in opts if "select" not in o.lower()]
+                    if non_empty:
+                        resolved[f["id"]] = non_empty[0]
+                elif any(k in lbl for k in ("experience", "years")):
+                    resolved[f["id"]] = exp_val
+                elif "expected" in lbl and any(k in lbl for k in ("ctc", "salary", "compensation")):
+                    resolved[f["id"]] = str(self.profile.expected_ctc or "12")
+                elif "current" in lbl and any(k in lbl for k in ("ctc", "salary", "compensation")):
+                    resolved[f["id"]] = str(self.profile.current_ctc or "8")
+                elif "notice" in lbl:
+                    resolved[f["id"]] = str(self.profile.notice_period_days or "30")
+                elif any(k in lbl for k in ("city", "location")):
+                    resolved[f["id"]] = str(self.profile.locations or "India")
+            return resolved
         match = re.search(r"\{.*\}", raw, re.DOTALL)
         if not match:
             return resolved
@@ -1657,9 +1685,15 @@ Return STRICT JSON ONLY:
                     # Only refine title if it matches the selected card (or we opened /jobs/view/ directly)
                     if is_view_page or not job_title or job_title[:15].lower() in detail["title"].lower() or detail["title"][:15].lower() in job_title.lower():
                         job_title = detail["title"]
-                if detail.get("company") and detail["company"].strip().lower() != job_title.strip().lower():
-                    company = detail["company"]
-                elif (company == "Unknown Company" or company.strip().lower() == job_title.strip().lower()) and "|" in (detail.get("pageTitle") or ""):
+                norm_title = re.sub(r"\s*\(verified job\)\s*", "", job_title, flags=re.IGNORECASE).strip().lower()
+                det_comp = (detail.get("company") or "").strip()
+                det_comp_norm = re.sub(r"\s*\(verified job\)\s*", "", det_comp, flags=re.IGNORECASE).strip().lower()
+                if det_comp and det_comp_norm and det_comp_norm != norm_title:
+                    company = det_comp
+                if (
+                    company == "Unknown Company"
+                    or re.sub(r"\s*\(verified job\)\s*", "", company, flags=re.IGNORECASE).strip().lower() == norm_title
+                ) and "|" in (detail.get("pageTitle") or ""):
                     # LinkedIn titles look like: "Job Title | Company Name | LinkedIn"
                     parts = [p.strip() for p in detail["pageTitle"].split("|") if p.strip()]
                     if len(parts) >= 2 and parts[1].lower() != "linkedin":
@@ -1917,6 +1951,10 @@ Return STRICT JSON ONLY:
                         page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
                         self._human_pause(page, 1200, 2000)
             except Exception as exc:
+                err_low = str(exc).lower()
+                if "target crashed" in err_low or "target closed" in err_low or "browser has been closed" in err_low:
+                    self._log(f"Browser tab crashed ({exc}) — ending cycle cleanly to prevent cascade errors.")
+                    break
                 self._log(f"LinkedIn card error: {exc}")
                 self._dismiss_linkedin_modal(page)
                 continue
