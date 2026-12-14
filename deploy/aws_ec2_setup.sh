@@ -6,12 +6,14 @@ sudo apt-get update
 sudo apt-get install -y docker.io docker-compose-v2 nginx git
 
 sudo systemctl enable --now docker
-sudo usermod -aG docker "$USER" || true
+TARGET_USER="${SUDO_USER:-${USER:-ubuntu}}"
+sudo usermod -aG docker "$TARGET_USER" || true
 
-APP_DIR="${APP_DIR:-$HOME/AutonomousAgent}"
+APP_DIR="${APP_DIR:-/opt/AutonomousAgent}"
 if [ ! -d "$APP_DIR/.git" ]; then
-  echo "Clone your GitHub repo into $APP_DIR first or set APP_DIR."
-  exit 1
+  sudo mkdir -p "$(dirname "$APP_DIR")"
+  sudo git clone https://github.com/AnnamalaiEswaran-A/AutonomousAgent.git "$APP_DIR"
+  sudo chown -R "$TARGET_USER":"$TARGET_USER" "$APP_DIR" || true
 fi
 
 cd "$APP_DIR"
