@@ -6,11 +6,14 @@ import json
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator, Optional
 from urllib.parse import quote_plus
 
 from playwright.sync_api import BrowserContext, Page, sync_playwright
@@ -504,6 +507,60 @@ Return STRICT JSON ONLY:
         heuristic_score = min(90, 60 + len(skills) * 8) if skills else 65
         return {"ok": True, "score": heuristic_score, "reason": f"Score {heuristic_score}/100 — {fb_reason}", "matched_skills": skills}
     return {"ok": False, "score": 0, "reason": fb_reason, "matched_skills": []}
+
+
+def _find_free_x_display(start: int = 100, end: int = 199) -> int:
+    for d in range(start, end + 1):
+        if not Path(f"/tmp/.X{d}-lock").exists() and not Path(f"/tmp/.X11-unix/X{d}").exists():
+            return d
+    return start
+
+
+@contextmanager
+def linux_xvfb_display(start_openbox: bool = False) -> Iterator[Optional[dict[str, Any]]]:
+    """Spin up an isolated Xvfb virtual display on Linux so Chromium runs headed without bot 403s."""
+    if sys.platform == "win32" or not shutil.which("Xvfb"):
+        yield None
+        return
+
+    display_num = _find_free_x_display()
+    display_str = f":{display_num}"
+    procs: list[subprocess.Popen[Any]] = []
+    try:
+        xvfb_proc = subprocess.Popen(
+            ["Xvfb", display_str, "-screen", "0", "1366x840x24", "-ac", "+extension", "RANDR"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        procs.append(xvfb_proc)
+        sock_path = Path(f"/tmp/.X11-unix/X{display_num}")
+        for _ in range(30):
+            if sock_path.exists():
+                break
+            time.sleep(0.1)
+
+        env = {**os.environ, "DISPLAY": display_str}
+        if start_openbox and shutil.which("openbox"):
+            ob_proc = subprocess.Popen(
+                ["openbox"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            procs.append(ob_proc)
+            time.sleep(0.3)
+
+        yield {"display": display_str, "env": env}
+    finally:
+        for proc in reversed(procs):
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 
 def launch_persistent_browser(
@@ -2056,6 +2113,9 @@ Return ONLY JSON:
         if exp_int is not None:
             self._apply_naukri_experience_slider(page, exp_int)
         self._snap(page, "Loaded Naukri Jobs search")
+        if "access denied" in (page.title() or "").lower():
+            self._log("Naukri returned Access Denied (WAF/headless block). Verify Naukri login in Connect Browser and retry.")
+            return applied_so_far
 
         # Extract title, company, and href right from the search result cards
         listings = page.evaluate(
@@ -2211,17 +2271,21 @@ Return ONLY JSON:
 
     def run_cycle(self) -> dict[str, Any]:
         applied = 0
-        with sync_playwright() as pw:
-            context = launch_persistent_browser(pw, self.profile_dir)
-            try:
-                page = context.pages[0] if context.pages else context.new_page()
-                platforms = [p.lower() for p in self.profile.platforms]
-                if "linkedin" in platforms and not self.stop_event.is_set():
-                    applied = self._hunt_linkedin(page, applied)
-                if "naukri" in platforms and not self.stop_event.is_set():
-                    applied = self._hunt_naukri(page, applied)
-            finally:
-                context.close()
+        with linux_xvfb_display() as xv:
+            with sync_playwright() as pw:
+                if xv is not None:
+                    context = launch_persistent_browser(pw, self.profile_dir, headless=False, env=xv["env"])
+                else:
+                    context = launch_persistent_browser(pw, self.profile_dir)
+                try:
+                    page = context.pages[0] if context.pages else context.new_page()
+                    platforms = [p.lower() for p in self.profile.platforms]
+                    if "linkedin" in platforms and not self.stop_event.is_set():
+                        applied = self._hunt_linkedin(page, applied)
+                    if "naukri" in platforms and not self.stop_event.is_set():
+                        applied = self._hunt_naukri(page, applied)
+                finally:
+                    context.close()
 
         status = "stopped" if self.stop_event.is_set() else "success"
         summary = f"Applied to {applied} job(s) in this cycle."

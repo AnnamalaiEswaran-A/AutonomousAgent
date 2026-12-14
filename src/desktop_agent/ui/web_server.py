@@ -765,11 +765,16 @@ _DESKTOP_HTML = """<!DOCTYPE html>
 
     let remotePopup = null;
     async function startRemoteBrowser(platform) {
-      remotePopup = window.open(
-        '/browser',
-        'LinkedInNaukriBrowser',
-        'width=1360,height=860,resizable=yes,scrollbars=yes'
-      );
+      const preferInline = window.innerWidth <= 900;
+      if (!preferInline) {
+        remotePopup = window.open(
+          '/browser',
+          'LinkedInNaukriBrowser',
+          'width=1360,height=860,resizable=yes,scrollbars=yes'
+        );
+      } else {
+        remotePopup = null;
+      }
       const res = await fetch('/api/jobs/browser/start', {
         method:'POST',
         headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
@@ -782,11 +787,11 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       document.getElementById('remoteBrowserBox').style.display = 'block';
       const st = document.getElementById('remoteBrowserStatus');
       const vncFrame = document.getElementById('remoteBrowserVncFrame');
-      if (!remotePopup || remotePopup.closed) {
+      if (preferInline || !remotePopup || remotePopup.closed) {
         if (st) st.textContent = 'Browser session opened below (LinkedIn & Naukri tabs):';
         if (vncFrame) {
           vncFrame.style.display = 'block';
-          vncFrame.src = '/browser?embed=1';
+          vncFrame.src = '/browser?embed=1&t=' + Date.now();
         }
       } else {
         if (st) st.textContent = 'Browser window opened with LinkedIn & Naukri login pages.';

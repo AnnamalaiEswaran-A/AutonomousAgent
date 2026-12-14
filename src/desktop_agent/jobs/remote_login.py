@@ -15,20 +15,13 @@ from typing import Any, Optional
 
 from playwright.sync_api import sync_playwright
 
-from desktop_agent.jobs.playwright_hunter import launch_persistent_browser
+from desktop_agent.jobs.playwright_hunter import launch_persistent_browser, linux_xvfb_display
 
 
 LOGIN_URLS = {
     "linkedin": "https://www.linkedin.com/login",
     "naukri": "https://www.naukri.com/nlogin/login",
 }
-
-
-def _find_free_display(start: int = 100, end: int = 199) -> int:
-    for d in range(start, end + 1):
-        if not Path(f"/tmp/.X{d}-lock").exists() and not Path(f"/tmp/.X11-unix/X{d}").exists():
-            return d
-    return 100
 
 
 def _find_free_port() -> int:
@@ -150,142 +143,117 @@ class RemoteBrowserLoginSession:
             pass
 
     def _worker(self, initial_focus: str) -> None:
-        procs: list[subprocess.Popen[Any]] = []
+        vnc_proc: Optional[subprocess.Popen[Any]] = None
         launch_env: Optional[dict[str, str]] = None
         headless: Optional[bool] = None
         viewport_none = False
 
         try:
-            has_xvfb = sys.platform != "win32" and bool(shutil.which("Xvfb")) and bool(shutil.which("x11vnc"))
-            if has_xvfb:
-                display_num = _find_free_display()
-                display_str = f":{display_num}"
-                xvfb_proc = subprocess.Popen(
-                    ["Xvfb", display_str, "-screen", "0", "1366x840x24", "-ac", "+extension", "RANDR"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                procs.append(xvfb_proc)
-                sock_path = Path(f"/tmp/.X11-unix/X{display_num}")
-                for _ in range(30):
-                    if sock_path.exists():
-                        break
-                    time.sleep(0.1)
-
-                launch_env = {**os.environ, "DISPLAY": display_str}
-                if shutil.which("openbox"):
-                    ob_proc = subprocess.Popen(
-                        ["openbox"],
+            with linux_xvfb_display(start_openbox=True) as xv:
+                if xv is not None and shutil.which("x11vnc"):
+                    launch_env = xv["env"]
+                    port = _find_free_port()
+                    vnc_proc = subprocess.Popen(
+                        [
+                            "x11vnc",
+                            "-display",
+                            xv["display"],
+                            "-listen",
+                            "127.0.0.1",
+                            "-rfbport",
+                            str(port),
+                            "-nopw",
+                            "-forever",
+                            "-shared",
+                            "-noxdamage",
+                        ],
                         env=launch_env,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
-                    procs.append(ob_proc)
-                    time.sleep(0.3)
-
-                port = _find_free_port()
-                vnc_proc = subprocess.Popen(
-                    [
-                        "x11vnc",
-                        "-display",
-                        display_str,
-                        "-listen",
-                        "127.0.0.1",
-                        "-rfbport",
-                        str(port),
-                        "-nopw",
-                        "-forever",
-                        "-shared",
-                        "-noxdamage",
-                    ],
-                    env=launch_env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                procs.append(vnc_proc)
-                if _wait_tcp(port, timeout=6.0):
-                    self.vnc_port = port
-                    self.mode = "vnc"
+                    if _wait_tcp(port, timeout=6.0):
+                        self.vnc_port = port
+                        self.mode = "vnc"
+                    else:
+                        self.mode = "screenshot"
+                    headless = False
+                    viewport_none = True
+                elif sys.platform == "win32":
+                    headless = False
+                    viewport_none = True
+                    self.mode = "local_gui"
                 else:
                     self.mode = "screenshot"
-                headless = False
-                viewport_none = True
-            elif sys.platform == "win32":
-                headless = False
-                viewport_none = True
-                self.mode = "local_gui"
-            else:
-                self.mode = "screenshot"
 
-            with sync_playwright() as pw:
-                context = launch_persistent_browser(
-                    pw,
-                    self.profile_dir,
-                    headless=headless,
-                    env=launch_env,
-                    viewport_none=viewport_none,
-                )
-                try:
-                    li_page = context.pages[0] if context.pages else context.new_page()
-                    nk_page = context.new_page()
+                with sync_playwright() as pw:
+                    context = launch_persistent_browser(
+                        pw,
+                        self.profile_dir,
+                        headless=headless,
+                        env=launch_env,
+                        viewport_none=viewport_none,
+                    )
+                    try:
+                        li_page = context.pages[0] if context.pages else context.new_page()
+                        nk_page = context.new_page()
 
-                    for p, url in ((li_page, LOGIN_URLS["linkedin"]), (nk_page, LOGIN_URLS["naukri"])):
+                        for p, url in ((li_page, LOGIN_URLS["linkedin"]), (nk_page, LOGIN_URLS["naukri"])):
+                            try:
+                                p.goto(url, wait_until="domcontentloaded", timeout=25000)
+                            except Exception:
+                                pass
+
+                        pages_map = {"linkedin": li_page, "naukri": nk_page}
+                        active_page = pages_map.get(initial_focus, li_page)
                         try:
-                            p.goto(url, wait_until="domcontentloaded", timeout=25000)
+                            active_page.bring_to_front()
                         except Exception:
                             pass
-
-                    pages_map = {"linkedin": li_page, "naukri": nk_page}
-                    active_page = pages_map.get(initial_focus, li_page)
-                    try:
-                        active_page.bring_to_front()
-                    except Exception:
-                        pass
-                    active_page.wait_for_timeout(800)
-                    self._capture(active_page)
-
-                    while not self._stop_event.is_set():
-                        try:
-                            cmd, arg = self._cmd_q.get(timeout=1.2)
-                        except queue.Empty:
-                            self._capture(active_page)
-                            continue
-
-                        if cmd == "stop":
-                            break
-                        if cmd == "tab":
-                            target_key = "naukri" if str(arg).lower() == "naukri" else "linkedin"
-                            active_page = pages_map[target_key]
-                            try:
-                                active_page.bring_to_front()
-                            except Exception:
-                                pass
-                            active_page.wait_for_timeout(300)
-                        elif cmd == "goto":
-                            u = str(arg)
-                            if "naukri" in u.lower():
-                                active_page = nk_page
-                            else:
-                                active_page = li_page
-                            try:
-                                active_page.bring_to_front()
-                            except Exception:
-                                pass
-                            active_page.goto(u, wait_until="domcontentloaded", timeout=25000)
-                            active_page.wait_for_timeout(800)
-                        elif cmd == "click" and isinstance(arg, tuple):
-                            x, y = int(arg[0]), int(arg[1])
-                            active_page.mouse.click(x, y)
-                            active_page.wait_for_timeout(400)
-                        elif cmd == "type":
-                            active_page.keyboard.type(str(arg), delay=30)
-                            active_page.wait_for_timeout(250)
-                        elif cmd == "press":
-                            active_page.keyboard.press(str(arg))
-                            active_page.wait_for_timeout(400)
+                        active_page.wait_for_timeout(800)
                         self._capture(active_page)
-                finally:
-                    context.close()
+
+                        while not self._stop_event.is_set():
+                            try:
+                                cmd, arg = self._cmd_q.get(timeout=1.2)
+                            except queue.Empty:
+                                self._capture(active_page)
+                                continue
+
+                            if cmd == "stop":
+                                break
+                            if cmd == "tab":
+                                target_key = "naukri" if str(arg).lower() == "naukri" else "linkedin"
+                                active_page = pages_map[target_key]
+                                try:
+                                    active_page.bring_to_front()
+                                except Exception:
+                                    pass
+                                active_page.wait_for_timeout(300)
+                            elif cmd == "goto":
+                                u = str(arg)
+                                if "naukri" in u.lower():
+                                    active_page = nk_page
+                                else:
+                                    active_page = li_page
+                                try:
+                                    active_page.bring_to_front()
+                                except Exception:
+                                    pass
+                                active_page.goto(u, wait_until="domcontentloaded", timeout=25000)
+                                active_page.wait_for_timeout(800)
+                            elif cmd == "click" and isinstance(arg, tuple):
+                                x, y = int(arg[0]), int(arg[1])
+                                active_page.mouse.click(x, y)
+                                active_page.wait_for_timeout(400)
+                            elif cmd == "type":
+                                active_page.keyboard.type(str(arg), delay=30)
+                                active_page.wait_for_timeout(250)
+                            elif cmd == "press":
+                                active_page.keyboard.press(str(arg))
+                                active_page.wait_for_timeout(400)
+                            self._capture(active_page)
+                    finally:
+                        context.close()
         except Exception as exc:
             with self._lock:
                 self.last_error = str(exc)
@@ -293,12 +261,12 @@ class RemoteBrowserLoginSession:
             self.vnc_port = None
             self.mode = "idle"
             self._stop_event.set()
-            for proc in reversed(procs):
+            if vnc_proc is not None:
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=2.0)
+                    vnc_proc.terminate()
+                    vnc_proc.wait(timeout=2.0)
                 except Exception:
                     try:
-                        proc.kill()
+                        vnc_proc.kill()
                     except Exception:
                         pass
