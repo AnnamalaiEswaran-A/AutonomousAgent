@@ -1226,3 +1226,116 @@ def test_linkedin_sdui_hidden_radio_extraction_and_selection(tmp_path):
     assert hunter._select_radio_option(MagicMock(), modal, field, "No") is True
     assert state["checked"] is True
     stale_radio_loc.check.assert_not_called()
+
+
+def test_send_linkedin_referrals_searches_managers_lead_and_tops_up_with_normal_people(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="{}")
+
+    db = JobTrackerDB(tmp_path / "mgr_lead.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Managers Lead referral")
+    prof = JobProfile(
+        enable_referrals=True,
+        referrals_per_company=4,
+        referral_targets=["Managers / Lead"],
+        referral_keywords="Architect",
+    )
+    assert "Managers / Lead" in JobProfile().referral_targets
+
+    hunter = PlaywrightJobHunter(
+        profile=prof,
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_mgr_lead",
+    )
+
+    state = {"url": "", "visited": []}
+    fake_page = MagicMock()
+
+    def goto_side_effect(url, **_kw):
+        state["url"] = url
+        state["visited"].append(url)
+        fake_page.url = url
+
+    fake_page.goto.side_effect = goto_side_effect
+
+    def make_btn(name):
+        b = MagicMock()
+        b.is_visible.return_value = True
+        b.get_attribute.return_value = f"Invite {name} to connect"
+        return b
+
+    mgr_btns = [make_btn("Alice Manager")]
+    normal_btns = [make_btn("Alice Manager"), make_btn("Bob Normal"), make_btn("Carol Normal"), make_btn("Dave Normal")]
+    empty_loc = MagicMock()
+    empty_loc.count.return_value = 0
+
+    def _loc_for_list(btns):
+        loc = MagicMock()
+        loc.count.return_value = len(btns)
+        loc.nth.side_effect = lambda idx: btns[idx]
+        return loc
+
+    modal = MagicMock()
+    modal.inner_text.return_value = "Add a note?"
+    modal.locator.return_value.count.return_value = 0
+    note_btn = MagicMock(is_visible=MagicMock(return_value=True), is_enabled=MagicMock(return_value=True))
+    note_btn.count.return_value = 1
+    textarea = MagicMock()
+    textarea.count.return_value = 1
+    send_btn = MagicMock(is_enabled=MagicMock(return_value=True))
+    send_btn.count.return_value = 1
+
+    def modal_sub(sel):
+        sub = MagicMock()
+        if "Add a note" in sel:
+            sub.first = note_btn
+        elif "textarea" in sel:
+            sub.first = textarea
+        elif "Send invitation" in sel:
+            sub.first = send_btn
+        else:
+            sub.count.return_value = 0
+        return sub
+
+    modal.locator.side_effect = modal_sub
+
+    def page_loc(sel):
+        if "Invite " in sel:
+            if "keywords=Manager" in state["url"]:
+                return _loc_for_list(mgr_btns)
+            if state["url"].endswith("/people/"):
+                return _loc_for_list(normal_btns)
+            return empty_loc
+        loc = MagicMock()
+        loc.count.return_value = 0
+        if "dialog:visible" in sel:
+            loc.first = modal
+        return loc
+
+    fake_page.locator.side_effect = page_loc
+
+    sent = hunter._send_linkedin_referrals(fake_page, "https://www.linkedin.com/company/acme/", "Acme", ".NET Dev")
+    assert sent == 4
+    assert state["visited"] == [
+        "https://www.linkedin.com/company/acme/people/?keywords=Manager",
+        "https://www.linkedin.com/company/acme/people/?keywords=Lead",
+        "https://www.linkedin.com/company/acme/people/?keywords=Architect",
+        "https://www.linkedin.com/company/acme/people/",
+    ]
+    refs = db.list_referrals("Acme")
+    assert len(refs) == 4
+    assert {r["person_name"] for r in refs} == {"Alice Manager", "Bob Normal", "Carol Normal", "Dave Normal"}
+    assert [r["role_category"] for r in refs].count("Managers / Lead") == 1
+    assert [r["role_category"] for r in refs].count("Company Employee") == 3

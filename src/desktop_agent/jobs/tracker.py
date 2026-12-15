@@ -63,8 +63,9 @@ class JobProfile(BaseModel):
     auto_fill_all: bool = True
     extra_facts: str = ""
     referral_targets: list[str] = Field(
-        default_factory=lambda: ["HR / Recruiter", "Founder / CEO", "Same Role Employee"]
+        default_factory=lambda: ["HR / Recruiter", "Managers / Lead", "Founder / CEO", "Same Role Employee"]
     )
+    referral_keywords: str = ""
     referral_message_template: str = (
         "Hi {name}, I noticed the {job_title} opening at {company} and applied. "
         "I have {experience} years of experience in {keywords}. "

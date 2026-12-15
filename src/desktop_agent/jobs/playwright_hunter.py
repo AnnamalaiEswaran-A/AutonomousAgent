@@ -1641,14 +1641,16 @@ Return STRICT JSON ONLY:
         """Send up to `remaining_limit` Connect invitations from the currently open LinkedIn page."""
         sent_now = 0
         consecutive_failures = 0
-        for _attempt in range(10):
+        scroll_attempts = 0
+        max_attempts = max(12, remaining_limit * 4)
+        for _attempt in range(max_attempts):
             if sent_now >= remaining_limit or self.stop_event.is_set() or time.monotonic() > deadline:
                 break
-            if consecutive_failures >= 2:
+            if consecutive_failures >= 3:
                 break
 
             connect_btns = page.locator("button[aria-label^='Invite ']:visible, button:text-is('Connect'):visible")
-            btn_total = min(connect_btns.count(), 12)
+            btn_total = min(connect_btns.count(), 40)
             target_btn = None
             person_name = "Colleague"
             prof_url = ""
@@ -1691,7 +1693,30 @@ Return STRICT JSON ONLY:
                     continue
 
             if target_btn is None:
-                break
+                # Scroll down or click "Show more results" to load additional people on the company People tab
+                if scroll_attempts >= 3:
+                    break
+                scroll_attempts += 1
+                loaded_more = False
+                try:
+                    show_more = page.locator("button:has-text('Show more results'):visible").first
+                    if show_more.count() > 0 and show_more.is_visible():
+                        show_more.scroll_into_view_if_needed(timeout=2000)
+                        show_more.click(timeout=3000)
+                        loaded_more = True
+                    else:
+                        scroll_info = page.evaluate(
+                            "() => { const prev = window.scrollY; window.scrollBy(0, 750); return { moved: window.scrollY > prev, y: window.scrollY }; }"
+                        )
+                        if isinstance(scroll_info, dict) and scroll_info.get("moved"):
+                            loaded_more = True
+                except Exception:
+                    loaded_more = False
+                if not loaded_more:
+                    break
+                self._human_pause(page, 900, 1400)
+                continue
+            scroll_attempts = 0
             attempted_keys.add(btn_key)
 
             try:
@@ -1741,7 +1766,7 @@ Return STRICT JSON ONLY:
                     if send_btn.count() > 0 and send_btn.is_enabled():
                         send_btn.click(timeout=3000)
                         sent_this = True
-                else:
+                if not sent_this:
                     send_no_note = modal.locator("button:has-text('Send without a note'), button[aria-label*='Send without a note'], button:text-is('Send')").first
                     if send_no_note.count() > 0 and send_no_note.is_visible() and send_no_note.is_enabled():
                         send_no_note.click(timeout=3000)
@@ -1820,21 +1845,35 @@ Return STRICT JSON ONLY:
             return 0
         sent_count = 0
         limit = max(1, int(self.profile.referrals_per_company))
-        deadline = time.monotonic() + 75.0
+        deadline = time.monotonic() + max(90.0, float(limit) * 25.0)
         people_comp = self._resolve_company_people_base(page, company_url, company_name)
         if not people_comp:
             self._log(f"Skipped referrals for {company_name}: could not resolve LinkedIn Company People tab.")
             return 0
 
-        role_queries = []
+        role_queries: list[tuple[str, str]] = []
+        seen_q: set[str] = set()
+        def _add_role_query(cat: str, kw: str) -> None:
+            q_clean = kw.strip()
+            if q_clean and q_clean.lower() not in seen_q:
+                seen_q.add(q_clean.lower())
+                role_queries.append((cat, q_clean))
+
         for tgt in self.profile.referral_targets:
             if "HR" in tgt:
-                role_queries.append(("HR / Recruiter", "HR Recruiter Talent"))
+                _add_role_query("HR / Recruiter", "HR Recruiter Talent")
+            elif "Manager" in tgt or "Lead" in tgt:
+                _add_role_query("Managers / Lead", "Manager")
+                _add_role_query("Managers / Lead", "Lead")
             elif "Founder" in tgt or "CEO" in tgt:
-                role_queries.append(("Founder / CEO", "Founder CEO"))
+                _add_role_query("Founder / CEO", "Founder CEO")
             else:
                 first_kw = self.profile.keywords.split(",")[0].strip() or "Software Engineer"
-                role_queries.append(("Same Role Employee", first_kw))
+                _add_role_query("Same Role Employee", first_kw)
+
+        for raw_kw in (getattr(self.profile, "referral_keywords", "") or "").split(","):
+            if raw_kw.strip():
+                _add_role_query("Custom Keyword", raw_kw.strip())
 
         attempted_keys: set[str] = set()
 

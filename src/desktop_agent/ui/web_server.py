@@ -345,9 +345,12 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         <div class="chk-row">
           <label><input id="refEnabled" type="checkbox" checked /> Auto-send Referrals</label>
           <label><input id="refHr" type="checkbox" checked /> HR / Recruiter</label>
+          <label><input id="refManagerLead" type="checkbox" checked /> Managers / Lead</label>
           <label><input id="refFounder" type="checkbox" checked /> Founder / CEO</label>
           <label><input id="refRole" type="checkbox" checked /> Same Role Employee</label>
         </div>
+        <label>Extra Referral Search Keywords (comma-separated, optional)</label>
+        <input id="refKeywords" type="text" placeholder="e.g. Engineering Manager, Tech Lead, Director" />
         <label>Max Referral Requests / Company</label>
         <input id="refPerCompany" type="number" />
         <label>Referral Note Template</label>
@@ -683,8 +686,10 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       document.getElementById('refEnabled').checked = !!p.enable_referrals;
       const targets = p.referral_targets || [];
       document.getElementById('refHr').checked = targets.includes('HR / Recruiter');
+      document.getElementById('refManagerLead').checked = targets.includes('Managers / Lead');
       document.getElementById('refFounder').checked = targets.includes('Founder / CEO');
       document.getElementById('refRole').checked = targets.includes('Same Role Employee');
+      document.getElementById('refKeywords').value = p.referral_keywords || '';
       document.getElementById('refPerCompany').value = p.referrals_per_company || 4;
       document.getElementById('refTemplate').value = p.referral_message_template || '';
     }
@@ -695,6 +700,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       if (document.getElementById('platNaukri').checked) platforms.push('naukri');
       const referral_targets = [];
       if (document.getElementById('refHr').checked) referral_targets.push('HR / Recruiter');
+      if (document.getElementById('refManagerLead').checked) referral_targets.push('Managers / Lead');
       if (document.getElementById('refFounder').checked) referral_targets.push('Founder / CEO');
       if (document.getElementById('refRole').checked) referral_targets.push('Same Role Employee');
       return {
@@ -715,6 +721,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         platforms,
         enable_referrals: document.getElementById('refEnabled').checked,
         referral_targets,
+        referral_keywords: document.getElementById('refKeywords').value.trim(),
         referrals_per_company: parseInt(document.getElementById('refPerCompany').value || '4', 10),
         referral_message_template: document.getElementById('refTemplate').value
       };
