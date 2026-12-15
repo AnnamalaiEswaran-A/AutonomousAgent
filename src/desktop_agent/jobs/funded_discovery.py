@@ -167,7 +167,6 @@ def build_discovery_feed_urls(locations: str, window_days: int) -> list[tuple[st
         )
         if "india" in loc_low:
             _add("Inc42 Startups", "https://inc42.com/feed/")
-            _add("Entrackr Funding", "https://entrackr.com/feed/")
             _add("YourStory", "https://yourstory.com/feed")
 
     _add("TechCrunch Venture", "https://techcrunch.com/category/venture/feed/")
@@ -307,7 +306,7 @@ Extract genuine companies that recently raised funding OR were recently founded/
 Skip investment funds/VCs unless they are a tech startup themselves, skip generic listicles, and skip companies clearly outside software/tech/engineering unless relevant to candidate skills.
 For each valid company return:
 - idx (matching input idx)
-- company_name (clean official brand name only)
+- company_name (ONLY the short official brand name — strip descriptors like "Indian AI startup", "Physical AI startup", "fintech platform")
 - funding_round ("Pre-Seed" | "Seed" | "Series A" | "Newly Founded" | other stage)
 - amount (e.g. "$2.5M" or "₹12 Cr" or "")
 - funded_date (YYYY-MM-DD)
@@ -406,22 +405,52 @@ def discover_funded_companies(
         log("No matching recent startup signals fetched in this window.")
         return tracker.list_funded_companies(limit=100, user_id=user_id)
 
-    # Dedupe headlines before sending to AI
+    # Round-robin across sources so Google News, Inc42, YourStory, TechCrunch, Crunchbase, and YC all get represented
+    by_source: dict[str, list[RawStartupSignal]] = {}
+    for s in raw_signals:
+        by_source.setdefault(s.source, []).append(s)
+
+    interleaved: list[RawStartupSignal] = []
+    source_lists = list(by_source.values())
+    idx = 0
+    while len(interleaved) < len(raw_signals):
+        progressed = False
+        for lst in source_lists:
+            if idx < len(lst):
+                interleaved.append(lst[idx])
+                progressed = True
+        if not progressed:
+            break
+        idx += 1
+
     deduped_signals: list[RawStartupSignal] = []
     seen_titles: set[str] = set()
-    for s in raw_signals:
+    seen_comp_hints: set[str] = set()
+    for s in interleaved:
         tk = re.sub(r"\W+", "", s.title.lower())[:60]
+        ch = re.sub(r"\W+", "", (s.company_hint or "").lower())
+        if ch and ch in seen_comp_hints:
+            continue
         if tk and tk not in seen_titles:
             seen_titles.add(tk)
+            if ch:
+                seen_comp_hints.add(ch)
             deduped_signals.append(s)
 
-    log(f"Analyzing {len(deduped_signals[:25])} startup signals with AI...")
-    companies = extract_startups_with_ai(llm, deduped_signals[:25], profile, cfg)
+    log(f"Analyzing {len(deduped_signals[:30])} startup signals with AI...")
+    companies = extract_startups_with_ai(llm, deduped_signals[:30], profile, cfg)
 
     cur_comp = (profile.current_company or "").strip().lower()
     saved_count = 0
     for c in companies:
-        cname = c["company_name"].strip()
+        cname = re.sub(
+            r"^(?:(?:indian|us|uk|global|early-stage|physical|generative|enterprise|b2b|saas|fintech|healthtech|edtech|semiconductor|ai)\s+)*(?:startup|company|platform|firm|maker|app)\s+",
+            "",
+            c["company_name"].strip(),
+            flags=re.IGNORECASE,
+        ).strip(" -:")
+        if not cname:
+            continue
         if cur_comp and (cur_comp in cname.lower() or cname.lower() in cur_comp):
             continue
         if int(c.get("fit_score") or 0) < int(cfg.min_fit_score or 0):
