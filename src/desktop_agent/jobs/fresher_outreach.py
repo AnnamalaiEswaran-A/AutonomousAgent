@@ -51,12 +51,13 @@ def build_internship_note(
     amt_txt = str(company.get("amount") or "").strip()
     funding_info = f"{amt_txt} {round_txt}".strip() if amt_txt else round_txt
     skills = ", ".join([k.strip() for k in (profile.keywords or "software engineering").split(",") if k.strip()][:4]) or "software engineering"
+    job_pref = (cfg.job_preference or "").strip() or "Engineering / Software Internship"
 
     if cfg.ai_personalize_note:
         prompt = f"""Write a warm, concise LinkedIn connection note (STRICTLY <= 275 characters, plain text, no hashtags, no quotes).
 RECIPIENT FIRST NAME: {first_name}
 STARTUP: {cname} ({funding_info}, sector: {company.get('sector') or 'tech'})
-SENDER: Fresher/student seeking an Engineering/Software Internship
+SENDER JOB PREFERENCE: {job_pref} (Fresher/student)
 SENDER TOP SKILLS: {skills}
 RESUME HIGHLIGHT: {(profile.resume_text or '')[:450]}
 TEMPLATE GUIDANCE: {cfg.note_template}
@@ -151,13 +152,266 @@ class FresherOutreachEngine:
             elif "hr" in low or "recruit" in low:
                 _add("HR / Recruiter", "HR Recruiter Talent")
             else:
-                first_kw = (self.profile.keywords or "Software Engineer").split(",")[0].strip() or "Software"
+                pref_src = (self.cfg.job_preference or self.profile.keywords or "Software Engineer").strip()
+                first_kw = pref_src.split(",")[0].strip() or "Software"
                 _add("Same Role Employee", first_kw)
 
         for raw_kw in (self.cfg.extra_keywords or "").split(","):
             if raw_kw.strip():
                 _add("Custom Keyword", raw_kw.strip())
         return queries
+
+    def _handle_connect_modal(
+        self,
+        page: Page,
+        company: dict[str, Any],
+        person_name: str,
+        role_tier: str,
+        prof_url: str,
+        reopen_fn: Optional[Callable[[], None]] = None,
+    ) -> tuple[bool, bool]:
+        """Handle LinkedIn's Connect dialog (or custom-invite view): personalized note, quota fallback, weekly cap.
+
+        Returns `(sent_this, hard_stop)`.
+        """
+        cname = str(company.get("company_name") or "").strip()
+        is_preload = "custom-invite" in (getattr(page, "url", "") or "").lower()
+        modal = page.locator("main").first if is_preload else page.locator("dialog:visible, div[role='dialog']:visible").first
+        if not is_preload:
+            try:
+                modal.wait_for(state="visible", timeout=3500)
+            except Exception:
+                # Some LinkedIn accounts route Connect/<a href="/preload/custom-invite/"> straight into a page view
+                if "custom-invite" in (getattr(page, "url", "") or "").lower():
+                    modal = page.locator("main").first
+                else:
+                    return False, False
+
+        modal_text = (modal.inner_text(timeout=2000) or "").lower()
+        if "weekly invitation limit" in modal_text or "reached the weekly" in modal_text:
+            self._log("LinkedIn weekly invitation limit reached — stopping fresher outreach safely.")
+            self._helper._dismiss_linkedin_modal(page)
+            return False, True
+        if "how do you know" in modal_text or modal.locator("input[type='email']").count() > 0:
+            self._helper._dismiss_linkedin_modal(page)
+            return False, False
+
+        sent_this = False
+        used_note = False
+        note_txt = ""
+
+        if any(pat in modal_text for pat in _NOTE_QUOTA_PATTERNS):
+            if not self.note_quota_exhausted:
+                self.note_quota_exhausted = True
+                self._log("LinkedIn personalized note quota reached.")
+            if not self.cfg.send_without_note_on_quota:
+                self._helper._dismiss_linkedin_modal(page)
+                return False, True
+
+        note_btn = modal.locator(
+            "button:has-text('Add a note'), button[aria-label='Add a note'], a:has-text('Add a note'), a[aria-label='Add a note']"
+        ).first
+        can_try_note = (
+            not self.note_quota_exhausted
+            and note_btn.count() > 0
+            and note_btn.is_visible()
+            and note_btn.is_enabled()
+        )
+        if can_try_note:
+            note_btn.click(timeout=3000)
+            page.wait_for_timeout(450)
+            post_click_txt = (modal.inner_text(timeout=1500) or "").lower()
+            if any(pat in post_click_txt for pat in _NOTE_QUOTA_PATTERNS):
+                self.note_quota_exhausted = True
+                self._log("LinkedIn free personalized note limit hit — falling back to Send without a note.")
+                if not self.cfg.send_without_note_on_quota:
+                    self._helper._dismiss_linkedin_modal(page)
+                    return False, True
+            else:
+                note_txt = build_internship_note(
+                    llm=self.llm,
+                    cfg=self.cfg,
+                    profile=self.profile,
+                    person_name=person_name,
+                    company=company,
+                )
+                textarea = modal.locator(
+                    "textarea, textarea[name='message'], #custom-message, [role='textbox'][contenteditable='true'], [contenteditable='true']"
+                ).first
+                if textarea.count() > 0:
+                    try:
+                        textarea.click(timeout=2000)
+                        textarea.fill(note_txt, timeout=3000)
+                    except Exception:
+                        textarea.click(timeout=2000)
+                        page.keyboard.type(note_txt)
+                    page.wait_for_timeout(250)
+                send_btn = modal.locator(
+                    "button:has-text('Send'):not(:has-text('without')), button[aria-label*='Send invitation'], button:text-is('Send')"
+                ).first
+                if send_btn.count() > 0 and send_btn.is_enabled():
+                    send_btn.click(timeout=3000)
+                    sent_this = True
+                    used_note = True
+        elif note_btn.count() > 0 and note_btn.is_visible() and not note_btn.is_enabled():
+            if not self.note_quota_exhausted:
+                self.note_quota_exhausted = True
+                self._log("Add a note unavailable (free note quota exhausted) — sending without a note.")
+            if not self.cfg.send_without_note_on_quota:
+                self._helper._dismiss_linkedin_modal(page)
+                return False, True
+
+        if not sent_this and (not can_try_note or self.cfg.send_without_note_on_quota):
+            send_no_note = modal.locator(
+                "button:has-text('Send without a note'), button[aria-label*='Send without a note'], button:text-is('Send')"
+            ).first
+            if send_no_note.count() > 0 and send_no_note.is_visible() and send_no_note.is_enabled():
+                send_no_note.click(timeout=3000)
+                sent_this = True
+                used_note = False
+                note_txt = ""
+            else:
+                back_btn = modal.locator("button[aria-label='Back'], button:has-text('Back')").first
+                if back_btn.count() > 0 and back_btn.is_visible():
+                    back_btn.click(timeout=2000)
+                    page.wait_for_timeout(300)
+                    send_no_note2 = modal.locator(
+                        "button:has-text('Send without a note'), button[aria-label*='Send without a note']"
+                    ).first
+                    if send_no_note2.count() > 0 and send_no_note2.is_visible() and send_no_note2.is_enabled():
+                        send_no_note2.click(timeout=3000)
+                        sent_this = True
+                        used_note = False
+                        note_txt = ""
+                if not sent_this:
+                    self._helper._dismiss_linkedin_modal(page)
+                    if self.note_quota_exhausted and self.cfg.send_without_note_on_quota and can_try_note and reopen_fn:
+                        try:
+                            page.wait_for_timeout(300)
+                            reopen_fn()
+                            self._helper._human_pause(page, 600, 1000)
+                            modal2 = page.locator("dialog:visible, div[role='dialog']:visible").first
+                            send_no_note3 = modal2.locator(
+                                "button:has-text('Send without a note'), button[aria-label*='Send without a note'], button:text-is('Send')"
+                            ).first
+                            if send_no_note3.count() > 0 and send_no_note3.is_visible() and send_no_note3.is_enabled():
+                                send_no_note3.click(timeout=3000)
+                                sent_this = True
+                                used_note = False
+                                note_txt = ""
+                            else:
+                                self._helper._dismiss_linkedin_modal(page)
+                        except Exception:
+                            self._helper._dismiss_linkedin_modal(page)
+
+        if sent_this:
+            self.tracker.record_fresher_outreach(
+                company_name=cname,
+                person_name=person_name,
+                role_tier=role_tier,
+                profile_url=prof_url,
+                note_used=note_txt,
+                sent_with_note=used_note,
+                status="sent",
+                user_id=self.user_id,
+            )
+            mode_lbl = "with note" if used_note else "without note"
+            self._log(
+                f"Sent internship request {mode_lbl} to {person_name} ({role_tier}) at {cname}",
+                event_type="fresher_tracked",
+            )
+        else:
+            self._helper._dismiss_linkedin_modal(page)
+        return sent_this, False
+
+    def _invite_via_profile_links(
+        self,
+        page: Page,
+        company: dict[str, Any],
+        role_tier: str,
+        remaining_limit: int,
+        attempted_keys: set[str],
+        deadline: float,
+    ) -> tuple[int, bool]:
+        """Fallback for 3rd+/Creator-Mode cards showing 'Follow'/'Message': open /in/ profile and click Connect or More->Connect."""
+        if remaining_limit <= 0 or self.stop_event.is_set() or time.monotonic() > deadline:
+            return 0, False
+        cname = str(company.get("company_name") or "").strip()
+        raw_profiles = self._helper.extract_company_people_profiles(page)
+        if not raw_profiles:
+            return 0, False
+
+        # Prioritize Founders/CTOs/CEOs/Managers/Leads/Engineers before unrelated listings
+        def _priority(item: dict[str, Any]) -> int:
+            ct = str(item.get("cardText") or "").lower()
+            if any(w in ct for w in ("founder", "co-founder", "cto", "ceo")):
+                return 0
+            if any(w in ct for w in ("manager", "lead", "head", "director", "vp")):
+                return 1
+            if any(w in ct for w in ("engineer", "developer", "building", "intern", "hr", "recruit")):
+                return 2
+            return 3
+
+        candidates: list[dict[str, Any]] = []
+        for item in sorted(raw_profiles, key=_priority):
+            if not isinstance(item, dict):
+                continue
+            href = str(item.get("href") or "").strip()
+            pname = str(item.get("name") or "").strip() or "Colleague"
+            pkey = href.lower()
+            if not href or pkey in attempted_keys or self.tracker.has_contacted_outreach(
+                company_name=cname, profile_url=href, person_name=pname, user_id=self.user_id
+            ):
+                continue
+            candidates.append({"name": pname, "href": href, "key": pkey})
+
+        if not candidates:
+            return 0, False
+
+        sent_now = 0
+        prof_page = None
+        try:
+            prof_page = page.context.new_page()
+            for cand in candidates:
+                if sent_now >= remaining_limit or self.stop_event.is_set() or time.monotonic() > deadline:
+                    break
+                attempted_keys.add(cand["key"])
+                try:
+                    prof_page.goto(cand["href"], wait_until="domcontentloaded", timeout=20000)
+                    try:
+                        prof_page.wait_for_selector("main button", timeout=7000)
+                    except Exception:
+                        pass
+                    self._helper._human_pause(prof_page, 1200, 1900)
+                    self._helper._emit_live_frame(prof_page)
+                    if not self._helper.click_profile_top_card_connect(prof_page, cand["name"]):
+                        continue
+                    self._helper._human_pause(prof_page, 700, 1100)
+                    sent_this, hard_stop = self._handle_connect_modal(
+                        prof_page,
+                        company,
+                        cand["name"],
+                        role_tier,
+                        cand["href"],
+                        reopen_fn=lambda name=cand["name"]: self._helper.click_profile_top_card_connect(prof_page, name),
+                    )
+                    if sent_this:
+                        sent_now += 1
+                    if hard_stop:
+                        return sent_now, True
+                    self._helper._human_pause(prof_page, 1200, 2000)
+                except Exception:
+                    self._helper._dismiss_linkedin_modal(prof_page)
+                    continue
+        except Exception:
+            pass
+        finally:
+            if prof_page is not None:
+                try:
+                    prof_page.close()
+                except Exception:
+                    pass
+        return sent_now, False
 
     def _invite_from_page(
         self,
@@ -251,6 +505,12 @@ class FresherOutreachEngine:
                         )
                         if isinstance(scroll_info, dict) and scroll_info.get("moved"):
                             loaded_more = True
+                        elif "/search/results/people/" in (getattr(page, "url", "") or ""):
+                            next_pg = page.locator("button[aria-label='Next']:visible").first
+                            if next_pg.count() > 0 and next_pg.is_visible() and next_pg.is_enabled():
+                                next_pg.scroll_into_view_if_needed(timeout=2000)
+                                next_pg.click(timeout=3000)
+                                loaded_more = True
                 except Exception:
                     loaded_more = False
                 if not loaded_more:
@@ -270,130 +530,35 @@ class FresherOutreachEngine:
                     consecutive_failures += 1
                     break
 
-                modal = page.locator("dialog:visible, div[role='dialog']:visible").first
-                try:
-                    modal.wait_for(state="visible", timeout=3000)
-                except Exception:
-                    consecutive_failures += 1
-                    continue
-
-                modal_text = (modal.inner_text(timeout=2000) or "").lower()
-                if "weekly invitation limit" in modal_text or "reached the weekly" in modal_text:
-                    self._log("LinkedIn weekly invitation limit reached — stopping fresher outreach safely.")
-                    self._helper._dismiss_linkedin_modal(page)
-                    return sent_now, True
-                if "how do you know" in modal_text or modal.locator("input[type='email']").count() > 0:
-                    self._helper._dismiss_linkedin_modal(page)
-                    consecutive_failures += 1
-                    continue
-
-                sent_this = False
-                used_note = False
-                note_txt = ""
-
-                if any(pat in modal_text for pat in _NOTE_QUOTA_PATTERNS):
-                    if not self.note_quota_exhausted:
-                        self.note_quota_exhausted = True
-                        self._log("LinkedIn personalized note quota reached.")
-                    if not self.cfg.send_without_note_on_quota:
-                        self._helper._dismiss_linkedin_modal(page)
-                        return sent_now, True
-
-                note_btn = modal.locator("button:has-text('Add a note'), button[aria-label='Add a note']").first
-                can_try_note = (
-                    not self.note_quota_exhausted
-                    and note_btn.count() > 0
-                    and note_btn.is_visible()
-                    and note_btn.is_enabled()
+                sent_this, hard_stop = self._handle_connect_modal(
+                    page,
+                    company,
+                    person_name,
+                    role_tier,
+                    prof_url,
+                    reopen_fn=lambda b=target_btn: b.click(timeout=3000),
                 )
-                if can_try_note:
-                    note_btn.click(timeout=3000)
-                    page.wait_for_timeout(450)
-                    post_click_txt = (modal.inner_text(timeout=1500) or "").lower()
-                    if any(pat in post_click_txt for pat in _NOTE_QUOTA_PATTERNS):
-                        self.note_quota_exhausted = True
-                        self._log("LinkedIn free personalized note limit hit — falling back to Send without a note.")
-                        if not self.cfg.send_without_note_on_quota:
-                            self._helper._dismiss_linkedin_modal(page)
-                            return sent_now, True
-                    else:
-                        note_txt = build_internship_note(
-                            llm=self.llm,
-                            cfg=self.cfg,
-                            profile=self.profile,
-                            person_name=person_name,
-                            company=company,
-                        )
-                        textarea = modal.locator("textarea, textarea[name='message'], #custom-message").first
-                        if textarea.count() > 0:
-                            textarea.fill(note_txt, timeout=3000)
-                        send_btn = modal.locator(
-                            "button:has-text('Send'):not(:has-text('without')), button[aria-label*='Send invitation']"
-                        ).first
-                        if send_btn.count() > 0 and send_btn.is_enabled():
-                            send_btn.click(timeout=3000)
-                            sent_this = True
-                            used_note = True
-                elif note_btn.count() > 0 and note_btn.is_visible() and not note_btn.is_enabled():
-                    if not self.note_quota_exhausted:
-                        self.note_quota_exhausted = True
-                        self._log("Add a note unavailable (free note quota exhausted) — sending without a note.")
-                    if not self.cfg.send_without_note_on_quota:
-                        self._helper._dismiss_linkedin_modal(page)
-                        return sent_now, True
-
-                if not sent_this and (not can_try_note or self.cfg.send_without_note_on_quota):
-                    send_no_note = modal.locator(
-                        "button:has-text('Send without a note'), button[aria-label*='Send without a note'], button:text-is('Send')"
-                    ).first
-                    if send_no_note.count() > 0 and send_no_note.is_visible() and send_no_note.is_enabled():
-                        send_no_note.click(timeout=3000)
-                        sent_this = True
-                        used_note = False
-                        note_txt = ""
-                    else:
-                        # Sometimes clicking "Add a note" hit upsell sub-view; go Back or dismiss & retry once without note
-                        back_btn = modal.locator("button[aria-label='Back'], button:has-text('Back')").first
-                        if back_btn.count() > 0 and back_btn.is_visible():
-                            back_btn.click(timeout=2000)
-                            page.wait_for_timeout(300)
-                            send_no_note2 = modal.locator(
-                                "button:has-text('Send without a note'), button[aria-label*='Send without a note']"
-                            ).first
-                            if send_no_note2.count() > 0 and send_no_note2.is_visible() and send_no_note2.is_enabled():
-                                send_no_note2.click(timeout=3000)
-                                sent_this = True
-                                used_note = False
-                                note_txt = ""
-                        if not sent_this:
-                            self._helper._dismiss_linkedin_modal(page)
-
+                if hard_stop:
+                    return sent_now, True
                 if sent_this:
-                    self.tracker.record_fresher_outreach(
-                        company_name=cname,
-                        person_name=person_name,
-                        role_tier=role_tier,
-                        profile_url=prof_url,
-                        note_used=note_txt,
-                        sent_with_note=used_note,
-                        status="sent",
-                        user_id=self.user_id,
-                    )
                     sent_now += 1
                     consecutive_failures = 0
-                    mode_lbl = "with note" if used_note else "without note"
-                    self._log(
-                        f"Sent internship request {mode_lbl} to {person_name} ({role_tier}) at {cname}",
-                        event_type="fresher_tracked",
-                    )
                 else:
-                    self._helper._dismiss_linkedin_modal(page)
                     consecutive_failures += 1
                 self._helper._human_pause(page, 1200, 2200)
             except Exception:
                 consecutive_failures += 1
                 self._helper._dismiss_linkedin_modal(page)
                 continue
+
+        # Pass 2: For Creator-Mode / 3rd+ cards showing only Follow/Message, open /in/ profile & use More -> Connect
+        if sent_now < remaining_limit and not self.stop_event.is_set() and time.monotonic() <= deadline:
+            sent_prof, hard_stop = self._invite_via_profile_links(
+                page, company, role_tier, remaining_limit - sent_now, attempted_keys, deadline
+            )
+            sent_now += sent_prof
+            if hard_stop:
+                return sent_now, True
 
         return sent_now, False
 
@@ -415,7 +580,7 @@ class FresherOutreachEngine:
             return 0
 
         limit = max(1, int(self.cfg.requests_per_company))
-        deadline = time.monotonic() + max(90.0, float(limit) * 28.0)
+        deadline = time.monotonic() + max(150.0, float(limit) * 45.0)
         attempted_keys: set[str] = set()
         sent_count = 0
 
@@ -437,9 +602,23 @@ class FresherOutreachEngine:
             if hard_stop:
                 break
 
-        # Top-up with general company employees if keyword searches did not hit limit
+        # Click the company's "[2-10 employees]" count link after keyword searches so every associated employee is listed
         if sent_count < limit and not self.stop_event.is_set() and time.monotonic() <= deadline:
-            self._log(f"[{cname}] Sent {sent_count}/{limit} targeted invites — checking normal employees on People tab...")
+            if self._helper._open_company_employees_list(page, people_comp, allow_home_fallback=True):
+                self._log(
+                    f"[{cname}] Sent {sent_count}/{limit} targeted invites — opened company employees list to reach remaining employees..."
+                )
+                sent_now, hard_stop = self._invite_from_page(
+                    page, company, "Company Employee", limit - sent_count, attempted_keys, deadline
+                )
+                sent_count += sent_now
+                if hard_stop:
+                    self.tracker.update_funded_company_status(cname, "contacted" if sent_count > 0 else "no_connect_available", linkedin_url=people_comp, user_id=self.user_id)
+                    return sent_count
+
+        # Fallback: stay strictly on that company's People tab (without keyword filter) if still below limit
+        if sent_count < limit and not self.stop_event.is_set() and time.monotonic() <= deadline:
+            self._log(f"[{cname}] Sent {sent_count}/{limit} invites — checking {cname} People tab for remaining employees...")
             try:
                 page.goto(f"{people_comp}/people/", wait_until="domcontentloaded", timeout=15000)
                 self._helper._human_pause(page, 1400, 2100)
@@ -466,11 +645,15 @@ class FresherOutreachEngine:
             self.profile.resume_text = extract_resume_text(self.profile.resume_path)
 
         companies = self.tracker.list_funded_companies(limit=150, user_id=self.user_id)
+        min_fit = int(self.cfg.min_fit_score or 0)
         if self.cfg.outreach_mode == "auto":
-            pending = [c for c in companies if c.get("status") == "discovered"]
+            pending = [
+                c for c in companies
+                if c.get("status") == "discovered" and int(c.get("fit_score") or 0) >= min_fit
+            ]
             if len(pending) < self.cfg.max_companies_per_run:
                 self._log(
-                    f"Auto-Pilot: discovering recently funded/founded startups (window: {self.cfg.funding_window_days}d, locations: {self.cfg.locations})..."
+                    f"Auto-Pilot: discovering recently funded/founded startups (window: {self.cfg.funding_window_days}d, locations: {self.cfg.locations}, industries: {self.cfg.preferred_industries})..."
                 )
                 companies = discover_funded_companies(
                     llm=self.llm,
@@ -480,10 +663,19 @@ class FresherOutreachEngine:
                     user_id=self.user_id,
                     on_log=lambda m: self._log(m),
                 )
-            queue = [c for c in companies if c.get("status") == "discovered" and c.get("approved", True)]
+            queue = [
+                c for c in companies
+                if c.get("status") == "discovered"
+                and int(c.get("fit_score") or 0) >= min_fit
+            ]
         else:
-            queue = [c for c in companies if c.get("status") == "discovered" and c.get("approved", False)]
+            queue = [
+                c for c in companies
+                if c.get("status") == "discovered"
+                and c.get("approved", True)
+            ]
 
+        queue.sort(key=lambda c: int(c.get("fit_score") or 0), reverse=True)
         queue = queue[: max(1, int(self.cfg.max_companies_per_run))]
         if not queue:
             self._log("No approved startups in queue to contact. Run discovery or approve companies first.")
@@ -570,7 +762,12 @@ class FresherOutreachRunner:
             "Fresher Funded Startup Outreach",
             user_id=self.user_id,
         )
-        self.active_run_id = recorder.run_id
+        run_id = recorder.run_dir.name
+        self.active_run_id = run_id
+
+        def _emit(ev: dict[str, Any]) -> None:
+            ev.setdefault("run_id", run_id)
+            self.on_event(ev)
 
         def _worker() -> None:
             try:
@@ -582,7 +779,7 @@ class FresherOutreachRunner:
                 llm = create_llm_client(cfg)
                 profile = self.tracker.get_user_profile(user_id=self.user_id)
                 outreach_cfg = self.tracker.get_fresher_config(self.user_id)
-                self.on_event({"type": "run_started", "run_id": recorder.run_id, "task": "Fresher Funded Startup Outreach"})
+                _emit({"type": "run_started", "run_id": run_id, "model": cfg.llm.model, "task": "Fresher Funded Startup Outreach"})
                 engine = FresherOutreachEngine(
                     profile=profile,
                     outreach_cfg=outreach_cfg,
@@ -590,21 +787,21 @@ class FresherOutreachRunner:
                     llm=llm,
                     recorder=recorder,
                     stop_event=self._stop_event,
-                    on_event=self.on_event,
+                    on_event=_emit,
                     ask_user_callback=self.ask_user,
                     user_id=self.user_id,
                     profile_dir=self.profile_dir,
                 )
                 engine.run_once()
             except Exception as exc:
-                self.on_event({"type": "error", "step": 0, "message": str(exc)})
+                _emit({"type": "error", "step": 0, "message": str(exc)})
             finally:
                 self.running = False
-                self.on_event({"type": "run_finished", "status": "stopped" if self._stop_event.is_set() else "completed"})
+                _emit({"type": "run_finished", "status": "stopped" if self._stop_event.is_set() else "completed"})
 
         self._thread = threading.Thread(target=_worker, daemon=True, name=f"fresher-outreach-{self.user_id}")
         self._thread.start()
-        return recorder.run_id
+        return run_id
 
     def stop(self) -> None:
         self._stop_event.set()

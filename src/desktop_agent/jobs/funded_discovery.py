@@ -136,12 +136,25 @@ def parse_rss_items(xml_text: str, source_name: str, cutoff_dt: datetime) -> lis
     return signals
 
 
-def build_discovery_feed_urls(locations: str, window_days: int) -> list[tuple[str, str]]:
-    """Return `(source_label, url)` RSS feeds tailored to the user's location preference and window."""
+def build_discovery_feed_urls(
+    locations: str,
+    window_days: int,
+    preferred_industries: str = "",
+    job_preference: str = "",
+) -> list[tuple[str, str]]:
+    """Return `(source_label, url)` RSS feeds tailored to the user's location, industry, and job preference."""
     days = max(1, min(int(window_days or 30), 180))
     locs = [loc.strip() for loc in re.split(r"[,;/|]+", locations or "") if loc.strip()]
     if not locs:
         locs = ["India", "Remote"]
+
+    ind_terms = [t.strip() for t in re.split(r"[,;/|]+", preferred_industries or "") if len(t.strip()) > 1][:4]
+    if not ind_terms:
+        ind_terms = ["software", "AI", "SaaS", "tech"]
+    ind_clause = " OR ".join(f'"{t}"' if " " in t else t for t in ind_terms)
+
+    role_terms = [t.strip() for t in re.split(r"[,;/|]+", job_preference or "") if len(t.strip()) > 1][:2]
+    role_hint = f" ({' OR '.join(role_terms)})" if role_terms else ""
 
     feeds: list[tuple[str, str]] = []
     seen_urls: set[str] = set()
@@ -154,8 +167,8 @@ def build_discovery_feed_urls(locations: str, window_days: int) -> list[tuple[st
     for loc in locs[:4]:
         loc_low = loc.lower()
         region_q = "" if loc_low in {"global", "worldwide", "remote", "anywhere"} else loc
-        q_funded = f'("raised" OR "seed funding" OR "pre-seed" OR "series A") (startup OR software OR AI OR SaaS) {region_q} when:{days}d'.strip()
-        q_founded = f'("new startup" OR "just launched" OR "recently founded" OR "YC backed") (software OR AI OR engineering) {region_q} when:{days}d'.strip()
+        q_funded = f'("raised" OR "seed funding" OR "pre-seed" OR "series A") (startup OR {ind_clause}){role_hint} {region_q} when:{days}d'.strip()
+        q_founded = f'("new startup" OR "just launched" OR "recently founded" OR "YC backed") ({ind_clause}){role_hint} {region_q} when:{days}d'.strip()
         gl = "IN" if "india" in loc_low else "US"
         _add(
             f"Google News Funded ({loc})",
@@ -174,8 +187,13 @@ def build_discovery_feed_urls(locations: str, window_days: int) -> list[tuple[st
     return feeds
 
 
-def fetch_yc_recent_companies(locations: str, tech_keywords: str, limit: int = 12) -> list[RawStartupSignal]:
-    """Fetch recently launched/funded Y Combinator startups matching user location and stack from open YC JSON."""
+def fetch_yc_recent_companies(
+    locations: str,
+    tech_keywords: str,
+    preferred_industries: str = "",
+    limit: int = 12,
+) -> list[RawStartupSignal]:
+    """Fetch recently launched/funded Y Combinator startups matching user location, industry, and stack."""
     urls = [
         "https://yc-oss.github.io/api/companies/w25.json",
         "https://yc-oss.github.io/api/companies/s24.json",
@@ -183,7 +201,8 @@ def fetch_yc_recent_companies(locations: str, tech_keywords: str, limit: int = 1
     ]
     loc_tokens = [t.strip().lower() for t in re.split(r"[,;/|]+", locations or "") if t.strip()]
     want_global = not loc_tokens or any(t in {"global", "worldwide", "remote", "anywhere"} for t in loc_tokens)
-    kw_tokens = [t.strip().lower() for t in re.split(r"[\s,/|]+", tech_keywords or "") if len(t.strip()) > 1]
+    pref_blob = f"{tech_keywords} {preferred_industries}".strip()
+    kw_tokens = [t.strip().lower() for t in re.split(r"[\s,/|]+", pref_blob) if len(t.strip()) > 1]
 
     collected: list[RawStartupSignal] = []
     now = datetime.now(timezone.utc)
@@ -209,8 +228,9 @@ def fetch_yc_recent_companies(locations: str, tech_keywords: str, limit: int = 1
                 continue
             one_liner = str(c.get("one_liner") or "").strip()
             long_desc = str(c.get("long_description") or "").strip()
-            blob = f"{name} {one_liner} {long_desc}".lower()
-            if kw_tokens and not any(k in blob for k in kw_tokens) and not _TECH_HINT_RE.search(blob):
+            inds = " ".join(str(x) for x in (c.get("industries") or []))
+            blob = f"{name} {inds} {one_liner} {long_desc}".lower()
+            if kw_tokens and not any(k in blob for k in kw_tokens):
                 continue
             collected.append(
                 RawStartupSignal(
@@ -240,10 +260,19 @@ def _heuristic_extract(sig: RawStartupSignal, profile: JobProfile, cfg: FresherO
     if not name or len(name) < 2 or len(name) > 55:
         return None
     blob = f"{sig.title} {sig.summary}".lower()
-    score = 48
+    ind_tokens = [t.strip().lower() for t in re.split(r"[,;/|]+", cfg.preferred_industries or "") if len(t.strip()) > 1]
+    job_pref_str = f"{cfg.job_preference or ''} {profile.keywords or ''}"
+    kw_tokens = [t.strip().lower() for t in re.split(r"[\s,/|]+", job_pref_str) if len(t.strip()) > 1]
+    ind_hits = sum(1 for t in ind_tokens if t in blob)
+    kw_hits = sum(1 for k in kw_tokens if k in blob)
+
+    score = 30
     if _TECH_HINT_RE.search(blob):
         score += 18
-    kw_hits = sum(1 for k in re.split(r"[\s,/|]+", profile.keywords or "") if len(k.strip()) > 1 and k.strip().lower() in blob)
+    if ind_hits > 0:
+        score += min(30, ind_hits * 18)
+    elif ind_tokens and not _TECH_HINT_RE.search(blob):
+        score = 20
     score += min(25, kw_hits * 10)
     loc_txt = sig.location_hint or ""
     if not loc_txt:
@@ -262,7 +291,7 @@ def _heuristic_extract(sig: RawStartupSignal, profile: JobProfile, cfg: FresherO
         "domain": sig.domain_hint,
         "source_url": sig.url,
         "fit_score": min(98, score),
-        "fit_reason": f"Matched from {sig.source}",
+        "fit_reason": f"Matched {sig.source} (industry hits: {ind_hits}, preference hits: {kw_hits})",
     }
 
 
@@ -291,9 +320,11 @@ def extract_startups_with_ai(
         for i, s in enumerate(signals[:25])
     ]
 
-    prompt = f"""You are helping a fresher/student discover recently funded or newly founded companies for software/tech internships.
+    prompt = f"""You are helping a fresher/student discover recently funded or newly founded companies for internships that strictly match their preferred industries and job preferences.
 CANDIDATE PROFILE:
 - Preferred Startup Locations: {cfg.locations}
+- Preferred Industries / Domains: {cfg.preferred_industries or 'Software, AI, SaaS, Tech'}
+- Job / Internship Preference: {cfg.job_preference or profile.keywords}
 - Target Funding Stages: {', '.join(cfg.funding_stages)}
 - Skills / Stack: {profile.keywords}
 - Resume Excerpt: {(profile.resume_text or '')[:1600]}
@@ -303,7 +334,11 @@ NEWS / DIRECTORY ITEMS (JSON):
 
 TASK:
 Extract genuine companies that recently raised funding OR were recently founded/launched.
-Skip investment funds/VCs unless they are a tech startup themselves, skip generic listicles, and skip companies clearly outside software/tech/engineering unless relevant to candidate skills.
+Skip investment funds/VCs unless they are a tech startup themselves, and skip generic listicles.
+Score `fit_score` strictly (0-100):
+- Give 75-100 ONLY if the startup's industry clearly matches Preferred Industries AND has internship/engineering alignment with the user's Job Preference & Skills/Resume.
+- Give 40-74 for adjacent/partially matching tech companies.
+- Give 0-25 if the startup is in an unrelated industry (e.g. FMCG/food, traditional construction, offline retail) that does NOT match Preferred Industries or Job Preference.
 For each valid company return:
 - idx (matching input idx)
 - company_name (ONLY the short official brand name — strip descriptors like "Indian AI startup", "Physical AI startup", "fintech platform")
@@ -380,7 +415,12 @@ def discover_funded_companies(
     get_text = fetcher or _http_get_text
     cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, int(cfg.funding_window_days or 30)))
 
-    feeds = build_discovery_feed_urls(cfg.locations, cfg.funding_window_days)
+    feeds = build_discovery_feed_urls(
+        cfg.locations,
+        cfg.funding_window_days,
+        preferred_industries=cfg.preferred_industries,
+        job_preference=cfg.job_preference or profile.keywords,
+    )
     raw_signals: list[RawStartupSignal] = []
     for label, url in feeds:
         try:
@@ -394,7 +434,12 @@ def discover_funded_companies(
 
     if fetcher is None and any("newly founded" in s.lower() or "seed" in s.lower() for s in cfg.funding_stages):
         try:
-            yc_items = fetch_yc_recent_companies(cfg.locations, profile.keywords, limit=10)
+            yc_items = fetch_yc_recent_companies(
+                cfg.locations,
+                f"{cfg.job_preference or ''} {profile.keywords or ''}".strip(),
+                preferred_industries=cfg.preferred_industries,
+                limit=10,
+            )
             if yc_items:
                 log(f"Loaded {len(yc_items)} recent Y Combinator startup(s) matching filters.")
                 raw_signals.extend(yc_items)
@@ -468,7 +513,7 @@ def discover_funded_companies(
             source_url=c.get("source_url", ""),
             fit_score=int(c.get("fit_score") or 60),
             fit_reason=c.get("fit_reason", ""),
-            approved=(cfg.outreach_mode == "auto"),
+            approved=True,
             status="discovered",
         )
         saved_count += 1

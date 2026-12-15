@@ -229,8 +229,13 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     </div>
 
     <section class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;">
-        <h3 style="margin:0">Live Execution & Screen</h3>
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+        <div class="row" style="flex-wrap:wrap;">
+          <h3 style="margin:0;margin-right:6px;">Live Execution & Screen</h3>
+          <button style="font-size:12px;padding:6px 12px;" onclick="startTask()">Run Task</button>
+          <button class="secondary" style="font-size:12px;padding:6px 12px;" onclick="togglePause()">Pause</button>
+          <button class="danger" style="font-size:12px;padding:6px 12px;" onclick="stopTask()">STOP</button>
+        </div>
         <div class="row">
           <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;margin:0;width:auto;">
             <input id="rawToggle" type="checkbox" style="width:auto;margin:0;" /> Show raw JSON
@@ -457,6 +462,10 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         <p class="card-sub">Find startups that just raised funding or launched recently — before formal intern roles hit job boards. Make sure LinkedIn is signed in on the Job Hunter Login tab.</p>
         <label>Preferred Startup Locations (per user)</label>
         <input id="fLoc" type="text" value="India, Remote" placeholder="e.g. India, Bengaluru, Remote, US" />
+        <label>Preferred Industries / Domains</label>
+        <input id="fIndustries" type="text" value="Software, AI, SaaS, FinTech, Cloud" placeholder="e.g. Software, AI, SaaS, FinTech, HealthTech" />
+        <label>Job / Internship Role Preference (matches skills &amp; JD preference)</label>
+        <input id="fJobPref" type="text" placeholder="e.g. Software Engineer Intern, Full Stack, .NET, React (defaults to Job Profile skills)" />
         <div class="field-grid">
           <div>
             <label>Funding / Launch Window</label>
@@ -508,7 +517,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           </div>
           <div>
             <label>Requests / Startup</label>
-            <input id="fReqPerComp" type="number" min="1" max="15" value="4" />
+            <input id="fReqPerComp" type="number" min="1" max="25" value="10" />
           </div>
         </div>
         <div class="chk-row">
@@ -517,22 +526,41 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         </div>
         <label>Fallback Internship Note Template (&le; 295 chars)</label>
         <textarea id="fNoteTpl" rows="3"></textarea>
-        <div class="row" style="flex-wrap:wrap;">
+        <div class="step-next-row" style="flex-wrap:wrap;">
           <button class="secondary" onclick="saveFresherConfig()">Save Settings</button>
-          <button class="secondary" onclick="discoverFresherStartups()">Discover Startups</button>
-          <button id="fStartBtn" onclick="startFresherOutreach()">Start Internship Outreach</button>
-          <button class="danger" onclick="stopFresherOutreach()">Stop</button>
+          <button onclick="saveFresherConfig().then(()=>switchFresherSection('live'))">Save &amp; Go to Outreach →</button>
         </div>
-        <div id="fStatusMsg" style="margin-top:8px;font-size:12px;color:var(--muted);"></div>
       </section>
     </div>
 
     <div id="fresherRightCol">
       <section class="card" data-fsec="live">
         <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;">
-          <h3 style="margin:0;font-size:15px;">Live Startup Discovery &amp; Browser Preview</h3>
+          <div>
+            <h3 class="card-title" style="margin:0;">
+              <span>2A. Outreach Controls</span>
+              <span id="fresherRunBadge" class="badge">Idle</span>
+            </h3>
+            <p class="card-sub" style="margin:4px 0 0 0;">Discover recently funded/founded startups matching your industry &amp; job preference, or launch LinkedIn outreach.</p>
+          </div>
           <div class="row">
-            <span id="fresherRunBadge" class="badge">Idle</span>
+            <button class="secondary" style="font-size:12px;padding:6px 10px;" onclick="switchFresherSection('setup')">← Settings</button>
+            <button class="secondary" style="font-size:12px;padding:6px 10px;" onclick="switchFresherSection('tracker')">Tracker →</button>
+          </div>
+        </div>
+        <div class="row" style="flex-wrap:wrap;margin-top:10px;">
+          <button id="fStartBtn" onclick="startFresherOutreach()" style="flex:1;min-width:170px;">Start Internship Outreach</button>
+          <button id="fDiscoverBtn" class="secondary" onclick="discoverFresherStartups()">Discover Startups</button>
+          <button class="secondary" onclick="saveFresherConfig()">Save Settings</button>
+          <button id="fStopBtn" class="danger" onclick="stopFresherOutreach()">Stop</button>
+        </div>
+        <div id="fStatusMsg" style="margin-top:8px;font-size:12px;color:var(--accent);"></div>
+      </section>
+
+      <section class="card" data-fsec="live">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;">
+          <h3 style="margin:0;font-size:15px;">2B. Live Outreach Logs &amp; Browser Preview</h3>
+          <div class="row">
             <button class="secondary" style="font-size:12px;padding:6px 10px;" onclick="openFullscreenPreview('fresherScreenPreview', 'Fresher Startups — Live Browser')">View Full Screen</button>
           </div>
         </div>
@@ -562,7 +590,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           <table>
             <thead>
               <tr>
-                <th>Send?</th>
+                <th><label style="display:flex;align-items:center;gap:4px;margin:0;cursor:pointer;"><input id="fSelectAllChk" type="checkbox" checked style="width:auto;margin:0;" onchange="toggleAllStartups(this.checked)" /> Send?</label></th>
                 <th>Company</th>
                 <th>Round / Amount</th>
                 <th>Location</th>
@@ -912,6 +940,8 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       if (document.getElementById('fRoleEmp').checked) target_roles.push('Same Role / Normal Employee');
       return {
         locations: document.getElementById('fLoc').value.trim() || 'India, Remote',
+        preferred_industries: document.getElementById('fIndustries').value.trim() || 'Software, AI, SaaS, FinTech, Cloud',
+        job_preference: document.getElementById('fJobPref').value.trim(),
         funding_window_days: parseInt(document.getElementById('fWindow').value || '30', 10),
         min_fit_score: parseInt(document.getElementById('fMinFit').value || '40', 10),
         funding_stages: stages,
@@ -919,7 +949,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         target_roles,
         extra_keywords: document.getElementById('fExtraKw').value.trim(),
         max_companies_per_run: parseInt(document.getElementById('fMaxCompanies').value || '5', 10),
-        requests_per_company: parseInt(document.getElementById('fReqPerComp').value || '4', 10),
+        requests_per_company: parseInt(document.getElementById('fReqPerComp').value || '10', 10),
         send_without_note_on_quota: document.getElementById('fSendNoNote').checked,
         ai_personalize_note: document.getElementById('fAiNote').checked,
         note_template: document.getElementById('fNoteTpl').value.trim()
@@ -931,6 +961,8 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       if (!res.ok) return;
       const c = await res.json();
       document.getElementById('fLoc').value = c.locations || 'India, Remote';
+      document.getElementById('fIndustries').value = c.preferred_industries || 'Software, AI, SaaS, FinTech, Cloud';
+      document.getElementById('fJobPref').value = c.job_preference || '';
       document.getElementById('fWindow').value = String(c.funding_window_days || 30);
       document.getElementById('fMinFit').value = String(c.min_fit_score ?? 40);
       const stages = c.funding_stages || [];
@@ -946,10 +978,21 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       document.getElementById('fRoleEmp').checked = roles.some(r => r.includes('Normal') || r.includes('Same Role'));
       document.getElementById('fExtraKw').value = c.extra_keywords || '';
       document.getElementById('fMaxCompanies').value = String(c.max_companies_per_run || 5);
-      document.getElementById('fReqPerComp').value = String(c.requests_per_company || 4);
+      document.getElementById('fReqPerComp').value = String(c.requests_per_company || 10);
       document.getElementById('fSendNoNote').checked = c.send_without_note_on_quota !== false;
       document.getElementById('fAiNote').checked = c.ai_personalize_note !== false;
       document.getElementById('fNoteTpl').value = c.note_template || '';
+    }
+
+    function addFresherLog(text, color = '#93c5fd') {
+      const fLog = document.getElementById('fresherLog');
+      if (!fLog) return;
+      const fd = document.createElement('div');
+      fd.className = 'log-item';
+      fd.style.color = color;
+      fd.style.whiteSpace = 'pre-wrap';
+      fd.textContent = text;
+      fLog.prepend(fd);
     }
 
     async function saveFresherConfig() {
@@ -962,30 +1005,45 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       const st = document.getElementById('fStatusMsg');
       if (res.ok) {
         if (st) st.textContent = 'Settings saved.';
+        return true;
       } else {
         alert(await res.text());
+        return false;
       }
     }
 
     async function discoverFresherStartups() {
       const st = document.getElementById('fStatusMsg');
-      if (st) st.textContent = 'Discovering recently funded & newly founded startups...';
-      await saveFresherConfig();
-      const res = await fetch('/api/fresher/discover', {
-        method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
-        body:JSON.stringify({
-          provider: document.getElementById('providerSelect').value,
-          model: document.getElementById('modelInput').value.trim()
-        })
-      });
-      if (!res.ok) {
-        if (st) st.textContent = '';
-        return alert(await res.text());
+      const btn = document.getElementById('fDiscoverBtn');
+      if (activeFresherSec !== 'all') switchFresherSection('live');
+      if (st) st.textContent = 'Discovering recently funded & newly founded startups matching your industry & preference...';
+      addFresherLog('[Fresher] Starting startup discovery...');
+      if (btn) btn.disabled = true;
+      try {
+        const saved = await saveFresherConfig();
+        if (!saved) return;
+        const res = await fetch('/api/fresher/discover', {
+          method:'POST',
+          headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+          body:JSON.stringify({
+            provider: document.getElementById('providerSelect').value,
+            model: document.getElementById('modelInput').value.trim()
+          })
+        });
+        if (!res.ok) {
+          const err = await res.text();
+          if (st) st.textContent = err;
+          addFresherLog('[Fresher] Discovery error: ' + err, '#fca5a5');
+          return alert(err);
+        }
+        const data = await res.json();
+        const msg = `Discovery complete: ${(data.companies || []).length} matching startup(s) in queue.`;
+        if (st) st.textContent = msg;
+        addFresherLog('[Fresher] ' + msg, '#86efac');
+        renderFresherData(data);
+      } finally {
+        if (btn) btn.disabled = false;
       }
-      const data = await res.json();
-      if (st) st.textContent = `Discovery complete: ${(data.companies || []).length} startup(s) in list.`;
-      renderFresherData(data);
     }
 
     async function toggleStartupApprove(id, approved) {
@@ -994,6 +1052,16 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
         body:JSON.stringify({ approved })
       });
+    }
+
+    async function toggleAllStartups(approved) {
+      const boxes = document.querySelectorAll('#fresherCompaniesBody input[type="checkbox"][data-cid]');
+      const jobs = [];
+      for (const box of boxes) {
+        box.checked = approved;
+        jobs.push(toggleStartupApprove(box.dataset.cid, approved));
+      }
+      await Promise.all(jobs);
     }
 
     async function addManualStartup() {
@@ -1012,7 +1080,12 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     }
 
     async function startFresherOutreach() {
-      await saveFresherConfig();
+      const st = document.getElementById('fStatusMsg');
+      if (activeFresherSec !== 'all') switchFresherSection('live');
+      addFresherLog('[Fresher] Saving settings and starting LinkedIn internship outreach...');
+      if (st) st.textContent = 'Launching Fresher Internship Outreach...';
+      const saved = await saveFresherConfig();
+      if (!saved) return;
       const res = await fetch('/api/fresher/start', {
         method:'POST',
         headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
@@ -1021,12 +1094,23 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           model: document.getElementById('modelInput').value.trim()
         })
       });
-      if (!res.ok) return alert(await res.text());
+      if (!res.ok) {
+        const err = await res.text();
+        if (st) st.textContent = err;
+        addFresherLog('[Fresher] Start failed: ' + err, '#fca5a5');
+        return alert(err);
+      }
+      const out = await res.json();
+      if (st) st.textContent = `Outreach running (Run: ${out.run_id || 'active'})...`;
+      addFresherLog(`[Fresher] Run ${out.run_id || ''} started.`, '#86efac');
       loadFresherData();
     }
 
     async function stopFresherOutreach() {
+      const st = document.getElementById('fStatusMsg');
       await fetch('/api/fresher/stop', { method:'POST', headers:{'X-Agent-Token': TOKEN} });
+      if (st) st.textContent = 'Stopping Fresher Outreach...';
+      addFresherLog('[Fresher] Stop requested.', '#fcd34d');
       loadFresherData();
     }
 
@@ -1047,7 +1131,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           const rnd = [c.funding_round, c.amount, c.funded_date].filter(Boolean).join(' · ');
           const src = c.source_url ? `<a href="${c.source_url}" target="_blank" style="color:var(--accent)">News</a>` : '-';
           const li = c.linkedin_url ? `<br/><a href="${c.linkedin_url}" target="_blank" style="color:var(--muted);font-size:11px;">LinkedIn</a>` : '';
-          tr.innerHTML = `<td><input type="checkbox" style="width:auto;margin:0;" ${c.approved ? 'checked' : ''} onchange="toggleStartupApprove(${c.id}, this.checked)" /></td>`
+          tr.innerHTML = `<td><input type="checkbox" data-cid="${c.id}" style="width:auto;margin:0;" ${c.approved ? 'checked' : ''} onchange="toggleStartupApprove(${c.id}, this.checked)" /></td>`
             + `<td><strong>${c.company_name}</strong><br/><small style="color:var(--muted)">${(c.sector || '').slice(0, 60)}</small></td>`
             + `<td>${rnd || '-'}</td><td>${c.location || '-'}</td><td><span class="badge">${c.fit_score || 0}%</span></td>`
             + `<td><strong>${c.outreach_sent_count || 0}</strong></td><td><span class="badge">${c.status}</span></td><td>${src}${li}</td>`;

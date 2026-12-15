@@ -1693,7 +1693,7 @@ Return STRICT JSON ONLY:
                     continue
 
             if target_btn is None:
-                # Scroll down or click "Show more results" to load additional people on the company People tab
+                # Scroll down, click "Show more results", or advance pagination ("Next") on search/results/people
                 if scroll_attempts >= 3:
                     break
                 scroll_attempts += 1
@@ -1710,6 +1710,12 @@ Return STRICT JSON ONLY:
                         )
                         if isinstance(scroll_info, dict) and scroll_info.get("moved"):
                             loaded_more = True
+                        elif "/search/results/people/" in (getattr(page, "url", "") or ""):
+                            next_pg = page.locator("button[aria-label='Next']:visible").first
+                            if next_pg.count() > 0 and next_pg.is_visible() and next_pg.is_enabled():
+                                next_pg.scroll_into_view_if_needed(timeout=2000)
+                                next_pg.click(timeout=3000)
+                                loaded_more = True
                 except Exception:
                     loaded_more = False
                 if not loaded_more:
@@ -1728,68 +1734,14 @@ Return STRICT JSON ONLY:
                     consecutive_failures += 1
                     break
 
-                modal = page.locator("dialog:visible, div[role='dialog']:visible").first
-                try:
-                    modal.wait_for(state="visible", timeout=3000)
-                except Exception:
-                    consecutive_failures += 1
-                    continue
-
-                modal_text = (modal.inner_text(timeout=2000) or "").lower()
-                if "weekly invitation limit" in modal_text or "reached the weekly" in modal_text:
-                    self._log("LinkedIn weekly invitation limit reached — skipping further referrals.")
-                    self._dismiss_linkedin_modal(page)
+                sent_this, weekly_hit = self._send_referral_connect_modal(
+                    page, role_cat, company_name, job_title, person_name, prof_url
+                )
+                if weekly_hit:
                     return sent_now, True
-                if "how do you know" in modal_text or modal.locator("input[type='email']").count() > 0:
-                    self._dismiss_linkedin_modal(page)
-                    consecutive_failures += 1
-                    continue
-
-                sent_this = False
-                note_btn = modal.locator("button:has-text('Add a note'), button[aria-label='Add a note']").first
-                if note_btn.count() > 0 and note_btn.is_visible() and note_btn.is_enabled():
-                    note_btn.click(timeout=3000)
-                    page.wait_for_timeout(400)
-                    msg = self.profile.referral_message_template.format(
-                        name=person_name.split()[0],
-                        company=company_name,
-                        job_title=job_title,
-                        experience=self.profile.experience_years,
-                        keywords=self.profile.keywords,
-                    )[:295]
-                    textarea = modal.locator("textarea, textarea[name='message'], #custom-message").first
-                    if textarea.count() > 0:
-                        textarea.fill(msg, timeout=3000)
-                    send_btn = modal.locator(
-                        "button:has-text('Send'):not(:has-text('without')), button[aria-label*='Send invitation']"
-                    ).first
-                    if send_btn.count() > 0 and send_btn.is_enabled():
-                        send_btn.click(timeout=3000)
-                        sent_this = True
-                if not sent_this:
-                    send_no_note = modal.locator("button:has-text('Send without a note'), button[aria-label*='Send without a note'], button:text-is('Send')").first
-                    if send_no_note.count() > 0 and send_no_note.is_visible() and send_no_note.is_enabled():
-                        send_no_note.click(timeout=3000)
-                        sent_this = True
-                    else:
-                        self._dismiss_linkedin_modal(page)
-
                 if sent_this:
-                    self.tracker.record_referral(
-                        company=company_name,
-                        person_name=person_name,
-                        role_category=role_cat,
-                        job_title=job_title,
-                        profile_url=prof_url,
-                        status="sent",
-                        user_id=self.user_id,
-                    )
                     sent_now += 1
                     consecutive_failures = 0
-                    self._log(
-                        f"Sent referral request to {person_name} ({role_cat}) at {company_name}",
-                        event_type="job_tracked",
-                    )
                 else:
                     consecutive_failures += 1
                 self._human_pause(page, 700, 1200)
@@ -1797,6 +1749,238 @@ Return STRICT JSON ONLY:
                 consecutive_failures += 1
                 self._dismiss_linkedin_modal(page)
                 continue
+
+        # Fallback: when cards show Follow/Message instead of inline Connect, open /in/ profile & use Connect or More -> Connect
+        if sent_now < remaining_limit and not self.stop_event.is_set() and time.monotonic() <= deadline:
+            sent_prof, weekly_hit = self._invite_referrals_via_profiles(
+                page, role_cat, company_name, job_title, remaining_limit - sent_now, attempted_keys, deadline
+            )
+            sent_now += sent_prof
+            if weekly_hit:
+                return sent_now, True
+        return sent_now, False
+
+    def _send_referral_connect_modal(
+        self,
+        page: Page,
+        role_cat: str,
+        company_name: str,
+        job_title: str,
+        person_name: str,
+        prof_url: str,
+    ) -> tuple[bool, bool]:
+        """Handle LinkedIn's Connect dialog (including <a> Add a note and contenteditable textbox) for referrals."""
+        modal = page.locator("dialog:visible, div[role='dialog']:visible").first
+        try:
+            modal.wait_for(state="visible", timeout=3000)
+        except Exception:
+            return False, False
+
+        modal_text = (modal.inner_text(timeout=2000) or "").lower()
+        if "weekly invitation limit" in modal_text or "reached the weekly" in modal_text:
+            self._log("LinkedIn weekly invitation limit reached — skipping further referrals.")
+            self._dismiss_linkedin_modal(page)
+            return False, True
+        if "how do you know" in modal_text or modal.locator("input[type='email']").count() > 0:
+            self._dismiss_linkedin_modal(page)
+            return False, False
+
+        sent_this = False
+        note_btn = modal.locator(
+            "button:has-text('Add a note'), button[aria-label='Add a note'], a:has-text('Add a note'), a[aria-label='Add a note']"
+        ).first
+        if note_btn.count() > 0 and note_btn.is_visible() and note_btn.is_enabled():
+            note_btn.click(timeout=3000)
+            page.wait_for_timeout(400)
+            msg = self.profile.referral_message_template.format(
+                name=person_name.split()[0],
+                company=company_name,
+                job_title=job_title,
+                experience=self.profile.experience_years,
+                keywords=self.profile.keywords,
+            )[:295]
+            textarea = modal.locator(
+                "textarea, textarea[name='message'], #custom-message, [role='textbox'][contenteditable='true'], [contenteditable='true']"
+            ).first
+            if textarea.count() > 0:
+                try:
+                    textarea.click(timeout=2000)
+                    textarea.fill(msg, timeout=3000)
+                except Exception:
+                    textarea.click(timeout=2000)
+                    page.keyboard.type(msg)
+                page.wait_for_timeout(250)
+            send_btn = modal.locator(
+                "button:has-text('Send'):not(:has-text('without')), button[aria-label*='Send invitation'], button:text-is('Send')"
+            ).first
+            if send_btn.count() > 0 and send_btn.is_enabled():
+                send_btn.click(timeout=3000)
+                sent_this = True
+        if not sent_this:
+            send_no_note = modal.locator(
+                "button:has-text('Send without a note'), button[aria-label*='Send without a note'], button:text-is('Send')"
+            ).first
+            if send_no_note.count() > 0 and send_no_note.is_visible() and send_no_note.is_enabled():
+                send_no_note.click(timeout=3000)
+                sent_this = True
+            else:
+                self._dismiss_linkedin_modal(page)
+
+        if sent_this:
+            self.tracker.record_referral(
+                company=company_name,
+                person_name=person_name,
+                role_category=role_cat,
+                job_title=job_title,
+                profile_url=prof_url,
+                status="sent",
+                user_id=self.user_id,
+            )
+            self._log(
+                f"Sent referral request to {person_name} ({role_cat}) at {company_name}",
+                event_type="job_tracked",
+            )
+        return sent_this, False
+
+    def extract_company_people_profiles(self, page: Page) -> list[dict[str, str]]:
+        """Extract visible non-sidebar /in/ profile links from a company People or employee search page."""
+        try:
+            raw = page.evaluate(
+                r"""() => {
+                    const out = [];
+                    const seen = new Set();
+                    const scope = document.querySelector('main') || document;
+                    const scopeTxt = scope.innerText || '';
+                    if (/^\s*0\s+associated\s+members\b/im.test(scopeTxt) || /\b0\s+results\b/i.test(scopeTxt)) {
+                        return [];
+                    }
+                    for (const a of scope.querySelectorAll('a[href*="/in/"]')) {
+                        if (a.offsetParent === null) continue;
+                        const rect = a.getBoundingClientRect();
+                        if (rect.left > 860) continue;
+                        const href = (a.href || '').split('?')[0].replace(/\/+$/, '');
+                        if (!href.includes('/in/') || seen.has(href.toLowerCase())) continue;
+                        const txt = (a.innerText || '').trim().split('\n')[0].replace(/\s*•.*$/, '').trim();
+                        if (!txt || txt.length > 70 || /post|comment|react/i.test(txt)) continue;
+                        const card = a.closest('li, div[data-view-name], div[componentkey], div[role="listitem"]') || a.parentElement?.parentElement;
+                        const cardTxt = card ? (card.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 180) : '';
+                        if (/\bPending\b|\b1st\b/.test(cardTxt)) continue;
+                        seen.add(href.toLowerCase());
+                        out.push({ name: txt, href, cardText: cardTxt });
+                    }
+                    return out.slice(0, 20);
+                }"""
+            )
+        except Exception:
+            return []
+        return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+    def click_profile_top_card_connect(self, prof_page: Page, person_name: str) -> bool:
+        """Click top-card Connect, or More -> Connect dropdown item, ignoring right-sidebar suggestions."""
+        first_tok = (person_name or "").strip().split()[0].lower() if (person_name or "").strip() else ""
+        cand_direct = prof_page.locator("main button[aria-label^='Invite ']:visible, main button:text-is('Connect'):visible")
+        d_count = min(cand_direct.count(), 12)
+        for di in range(d_count):
+            dbtn = cand_direct.nth(di)
+            try:
+                if not dbtn.is_visible() or not dbtn.is_enabled():
+                    continue
+                aria = (dbtn.get_attribute("aria-label", timeout=1000) or "").lower()
+                box = dbtn.bounding_box()
+                if isinstance(box, dict) and box.get("x", 0) > 850:
+                    continue
+                if first_tok and aria and "invite " in aria and first_tok not in aria:
+                    continue
+                dbtn.scroll_into_view_if_needed(timeout=2000)
+                dbtn.click(timeout=3000)
+                return True
+            except Exception:
+                continue
+
+        more_btn = prof_page.locator("main button:visible").filter(has_text=re.compile(r"^\s*More\s*$")).first
+        if more_btn.count() == 0:
+            more_btn = prof_page.locator("main button[aria-label='More actions']:visible").first
+        if more_btn.count() > 0 and more_btn.is_visible():
+            more_btn.scroll_into_view_if_needed(timeout=2000)
+            more_btn.click(timeout=3000)
+            prof_page.wait_for_timeout(700)
+            menu_conn = prof_page.locator(
+                "[role='menu'] [aria-label^='Invite ']:visible, "
+                "[role='menu'] [role='menuitem']:has-text('Connect'):visible, "
+                "div.artdeco-dropdown__content [aria-label^='Invite ']:visible, "
+                "div.artdeco-dropdown__content [role='button']:has-text('Connect'):visible, "
+                "div.artdeco-dropdown__content li:has-text('Connect'):visible"
+            ).first
+            if menu_conn.count() > 0 and menu_conn.is_visible():
+                menu_conn.click(timeout=3000)
+                return True
+        return False
+
+    def _invite_referrals_via_profiles(
+        self,
+        page: Page,
+        role_cat: str,
+        company_name: str,
+        job_title: str,
+        remaining_limit: int,
+        attempted_keys: set[str],
+        deadline: float,
+    ) -> tuple[int, bool]:
+        """Open /in/ profile tabs for Follow/Message cards and invite via Connect or More -> Connect."""
+        raw_profiles = self.extract_company_people_profiles(page)
+        if not raw_profiles or remaining_limit <= 0 or self.stop_event.is_set() or time.monotonic() > deadline:
+            return 0, False
+
+        candidates: list[dict[str, str]] = []
+        for item in raw_profiles:
+            href = str(item.get("href") or "").strip()
+            pname = str(item.get("name") or "").strip() or "Colleague"
+            pkey = href.lower()
+            if not href or pkey in attempted_keys:
+                continue
+            candidates.append({"name": pname, "href": href, "key": pkey})
+
+        if not candidates:
+            return 0, False
+
+        sent_now = 0
+        prof_page = None
+        try:
+            prof_page = page.context.new_page()
+            for cand in candidates:
+                if sent_now >= remaining_limit or self.stop_event.is_set() or time.monotonic() > deadline:
+                    break
+                attempted_keys.add(cand["key"])
+                try:
+                    prof_page.goto(cand["href"], wait_until="domcontentloaded", timeout=20000)
+                    try:
+                        prof_page.wait_for_selector("main button", timeout=7000)
+                    except Exception:
+                        pass
+                    self._human_pause(prof_page, 1200, 1900)
+                    self._emit_live_frame(prof_page)
+                    if not self.click_profile_top_card_connect(prof_page, cand["name"]):
+                        continue
+                    self._human_pause(prof_page, 700, 1100)
+                    sent_this, weekly_hit = self._send_referral_connect_modal(
+                        prof_page, role_cat, company_name, job_title, cand["name"], cand["href"]
+                    )
+                    if sent_this:
+                        sent_now += 1
+                    if weekly_hit:
+                        return sent_now, True
+                    self._human_pause(prof_page, 1100, 1900)
+                except Exception:
+                    self._dismiss_linkedin_modal(prof_page)
+                    continue
+        except Exception:
+            pass
+        finally:
+            if prof_page is not None:
+                try:
+                    prof_page.close()
+                except Exception:
+                    pass
         return sent_now, False
 
     def _resolve_company_people_base(self, page: Page, company_url: str, company_name: str) -> str:
@@ -1836,6 +2020,54 @@ Return STRICT JSON ONLY:
         except Exception:
             pass
         return ""
+
+    def _open_company_employees_list(self, page: Page, people_comp: str, allow_home_fallback: bool = False) -> bool:
+        """Click the company's '[2-10 employees]' / '[N employees]' link to view every associated person."""
+        def _find_emp_link():
+            loc = page.locator("a[href*='/search/results/people/'][href*='currentCompany']:visible").first
+            if loc.count() > 0:
+                return loc
+            pat = re.compile(r"\b\d[\d,\-+Kk]*\s+employees?\b", re.IGNORECASE)
+            loc2 = page.locator("a:visible").filter(has_text=pat).first
+            if loc2.count() > 0:
+                return loc2
+            return None
+
+        try:
+            emp_link = _find_emp_link()
+            if emp_link is None and allow_home_fallback and people_comp:
+                cur = (getattr(page, "url", "") or "").rstrip("/")
+                if cur != people_comp.rstrip("/"):
+                    page.goto(f"{people_comp}/", wait_until="domcontentloaded", timeout=15000)
+                    self._human_pause(page, 1200, 1900)
+                    emp_link = _find_emp_link()
+            if emp_link is None:
+                return False
+
+            href = ""
+            try:
+                href = (emp_link.get_attribute("href", timeout=2000) or "").strip()
+            except Exception:
+                href = ""
+            try:
+                emp_link.scroll_into_view_if_needed(timeout=2000)
+                emp_link.click(timeout=4000)
+                self._human_pause(page, 1500, 2200)
+            except Exception:
+                pass
+            cur_after = getattr(page, "url", "") or ""
+            if "/search/results/people/" not in cur_after and href:
+                full_url = href if href.startswith("http") else f"https://www.linkedin.com{href}"
+                page.goto(full_url, wait_until="domcontentloaded", timeout=15000)
+                self._human_pause(page, 1500, 2200)
+            try:
+                page.wait_for_selector("main a[href*='/in/']", timeout=6000)
+            except Exception:
+                pass
+            self._emit_live_frame(page)
+            return True
+        except Exception:
+            return False
 
     def _send_linkedin_referrals(self, page: Page, company_url: str, company_name: str, job_title: str) -> int:
         if not self.profile.enable_referrals or not company_name or company_name == "Unknown Company" or self.stop_event.is_set():
@@ -1914,6 +2146,12 @@ Return STRICT JSON ONLY:
                     page, "Company Employee", company_name, job_title, limit - sent_count, attempted_keys, deadline
                 )
                 sent_count += sent_now
+                if sent_count < limit and not self.stop_event.is_set() and time.monotonic() <= deadline:
+                    if self._open_company_employees_list(page, people_comp, allow_home_fallback=False):
+                        sent_more, _ = self._invite_from_current_page(
+                            page, "Company Employee", company_name, job_title, limit - sent_count, attempted_keys, deadline
+                        )
+                        sent_count += sent_more
             except Exception:
                 pass
 

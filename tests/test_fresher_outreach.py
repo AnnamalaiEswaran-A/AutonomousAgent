@@ -28,6 +28,7 @@ def test_fresher_tracker_per_user_config_and_isolation(tmp_path):
     # Defaults use Auto-Pilot and fallback without note when quota is reached
     default_cfg = db.get_fresher_config("usr_a")
     assert default_cfg.outreach_mode == "auto"
+    assert default_cfg.requests_per_company == 10
     assert default_cfg.send_without_note_on_quota is True
 
     db.save_fresher_config(
@@ -93,8 +94,14 @@ def test_parse_rss_window_and_discover_funded_companies(tmp_path):
     assert len(signals) == 1
     assert signals[0].company_hint == "ZapCloud AI"
 
-    in_feeds = build_discovery_feed_urls("India, Remote", 14)
+    in_feeds = build_discovery_feed_urls(
+        "India, Remote",
+        14,
+        preferred_industries="FinTech, AI",
+        job_preference="Backend Intern",
+    )
     assert any("Inc42" in label for label, _ in in_feeds)
+    assert any("FinTech" in url and "Backend+Intern" in url for _, url in in_feeds)
     de_feeds = build_discovery_feed_urls("Berlin", 14)
     assert any("Berlin" in url for _, url in de_feeds)
 
@@ -115,7 +122,7 @@ def test_parse_rss_window_and_discover_funded_companies(tmp_path):
                                 "founders": "Arjun Mehta",
                                 "domain": "zapcloud.ai",
                                 "fit_score": 91,
-                                "fit_reason": "Matches Python/React stack and India preference",
+                                "fit_reason": "Matches FinTech/Cloud industry and Python/React preference",
                             }
                         ]
                     }
@@ -123,7 +130,14 @@ def test_parse_rss_window_and_discover_funded_companies(tmp_path):
             )
 
     db = JobTrackerDB(tmp_path / "disc.db")
-    cfg = FresherOutreachConfig(locations="India", funding_window_days=30, outreach_mode="auto", min_fit_score=50)
+    cfg = FresherOutreachConfig(
+        locations="India",
+        preferred_industries="Cloud, AI",
+        job_preference="Python, React",
+        funding_window_days=30,
+        outreach_mode="auto",
+        min_fit_score=50,
+    )
     prof = JobProfile(keywords=".NET, Python, React", current_company="OtherCo")
     found = discover_funded_companies(
         llm=_ExtractLLM(),
@@ -136,6 +150,32 @@ def test_parse_rss_window_and_discover_funded_companies(tmp_path):
     assert len(found) == 1
     assert found[0]["company_name"] == "ZapCloud AI"
     assert found[0]["approved"] is True
+
+    # Unrelated industry in heuristic fallback is filtered below min_fit_score
+    unrelated_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Local Biz</title>
+      <item>
+        <title>GreenAcres Dairy raises $2M Seed round for cattle farms</title>
+        <link>https://example.com/dairy</link>
+        <description>Organic milk and cattle supply chain.</description>
+        <pubDate>{recent_rfc}</pubDate>
+      </item>
+    </channel></rss>"""
+
+    class _FailLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            raise RuntimeError("offline")
+
+    db2 = JobTrackerDB(tmp_path / "disc2.db")
+    res_unrelated = discover_funded_companies(
+        llm=_FailLLM(),
+        tracker=db2,
+        profile=prof,
+        cfg=cfg,
+        user_id="usr_2",
+        fetcher=lambda _url: unrelated_rss,
+    )
+    assert res_unrelated == []
 
 
 def test_fresher_outreach_handles_note_quota_and_normal_employee_top_up(tmp_path):
@@ -274,20 +314,41 @@ def test_fresher_outreach_handles_note_quota_and_normal_employee_top_up(tmp_path
 
 
 def test_web_api_fresher_endpoints(tmp_path, monkeypatch):
-    monkeypatch.setenv("JOB_TRACKER_DB", str(tmp_path / "web_fresher.db"))
-    app = create_app(AppConfig())
+    import time
+    from contextlib import nullcontext
+
+    monkeypatch.chdir(tmp_path)
+    cfg = AppConfig()
+    cfg.logging.runs_dir = str(tmp_path / "runs")
+    app = create_app(cfg)
     client = TestClient(app)
 
     home = client.get("/")
     assert home.status_code == 200
     assert "Fresher Startups" in home.text
+    assert 'id="fIndustries"' in home.text
+    assert 'id="fJobPref"' in home.text
+    # Primary outreach buttons sit directly ON TOP of the fresherLog window
+    assert home.text.index('id="fStartBtn"') < home.text.index('id="fresherLog"')
+    assert home.text.index('id="fDiscoverBtn"') < home.text.index('id="fresherLog"')
+    assert home.text.index('id="fStopBtn"') < home.text.index('id="fresherLog"')
 
     cfg_res = client.post(
         "/api/fresher/config",
-        json={"locations": "Hyderabad, Remote", "outreach_mode": "review", "send_without_note_on_quota": True},
+        json={
+            "locations": "Hyderabad, Remote",
+            "preferred_industries": "AI, Cloud, SaaS",
+            "job_preference": "Software Intern, Python",
+            "outreach_mode": "review",
+            "requests_per_company": 2,
+            "send_without_note_on_quota": True,
+        },
     )
     assert cfg_res.status_code == 200
-    assert client.get("/api/fresher/config").json()["locations"] == "Hyderabad, Remote"
+    loaded_cfg = client.get("/api/fresher/config").json()
+    assert loaded_cfg["locations"] == "Hyderabad, Remote"
+    assert loaded_cfg["preferred_industries"] == "AI, Cloud, SaaS"
+    assert loaded_cfg["job_preference"] == "Software Intern, Python"
 
     add_res = client.post(
         "/api/fresher/companies/manual",
@@ -301,6 +362,371 @@ def test_web_api_fresher_endpoints(tmp_path, monkeypatch):
     assert tracker["companies"][0]["company_name"] == "FreshSpark AI"
     assert tracker["companies"][0]["approved"] is False
 
+    # Re-approve and exercise full /api/fresher/start button -> runner -> outreach_company flow
+    assert client.post(f"/api/fresher/companies/{cid}/approve", json={"approved": True}).json()["ok"] is True
+
+    import desktop_agent.jobs.fresher_outreach as fo_mod
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+
+    class _FakeLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="Hi! Congrats on FreshSpark AI's launch. Excited for a Software Intern role.")
+
+    state = {"url": "https://www.linkedin.com/feed/"}
+    fake_page = MagicMock()
+    fake_page.url = state["url"]
+    fake_page.goto.side_effect = lambda url, **_kw: (state.__setitem__("url", url), setattr(fake_page, "url", url))
+
+    def make_btn(name):
+        b = MagicMock()
+        b.is_visible.return_value = True
+        b.get_attribute.return_value = f"Invite {name} to connect"
+        return b
+
+    btns = [make_btn("Neha Founder"), make_btn("Rohan Lead")]
+    btn_group = MagicMock()
+    btn_group.count.return_value = len(btns)
+    btn_group.nth.side_effect = lambda i: btns[i]
+
+    modal = MagicMock()
+    modal.inner_text.return_value = "Add a note to your invitation"
+    note_btn = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True), is_enabled=MagicMock(return_value=True))
+    textarea = MagicMock(count=MagicMock(return_value=1))
+    send_btn = MagicMock(count=MagicMock(return_value=1), is_enabled=MagicMock(return_value=True))
+    modal.locator.side_effect = lambda sel: MagicMock(
+        first=note_btn if "Add a note" in sel else (textarea if "textarea" in sel else send_btn),
+        count=MagicMock(return_value=0),
+    )
+
+    def page_loc(sel):
+        if "Invite " in sel:
+            return btn_group if "keywords=Founder" in state["url"] else MagicMock(count=MagicMock(return_value=0))
+        m = MagicMock()
+        m.count.return_value = 0
+        if "dialog:visible" in sel:
+            m.first = modal
+        return m
+
+    fake_page.locator.side_effect = page_loc
+    fake_ctx = MagicMock()
+    fake_ctx.pages = [fake_page]
+
+    class _FakePW:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(fo_mod, "create_llm_client", lambda _cfg: _FakeLLM())
+    monkeypatch.setattr(fo_mod, "linux_xvfb_display", lambda start_openbox=False: nullcontext(None))
+    monkeypatch.setattr(fo_mod, "sync_playwright", lambda: _FakePW())
+    monkeypatch.setattr(fo_mod, "launch_persistent_browser", lambda *a, **kw: fake_ctx)
+
+    start_res = client.post("/api/fresher/start", json={"provider": "openai", "model": "test-model"})
+    assert start_res.status_code == 200
+    assert start_res.json()["ok"] is True
+    assert start_res.json()["run_id"]
+
+    # Wait briefly for background outreach thread to complete
+    for _ in range(40):
+        tr = client.get("/api/fresher/tracker").json()
+        if not tr["running"] and tr["stats"]["invites_sent"] >= 2:
+            break
+        time.sleep(0.1)
+
+    final_tr = client.get("/api/fresher/tracker").json()
+    assert final_tr["running"] is False
+    assert final_tr["stats"]["invites_sent"] == 2
+    assert {r["person_name"] for r in final_tr["outreach_logs"]} == {"Neha Founder", "Rohan Lead"}
+
     csv_res = client.get("/api/fresher/export.csv")
     assert csv_res.status_code == 200
     assert "FreshSpark AI" in csv_res.text
+
+
+def test_fresher_outreach_clicks_employees_count_link_after_keywords(tmp_path):
+    class _PitchLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="Hi, congrats on AgentPhone's launch! Would love to connect for an internship.")
+
+    db = JobTrackerDB(tmp_path / "emp_count.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Employees count link")
+    cfg = FresherOutreachConfig(
+        target_roles=["Founder / CEO / CTO"],
+        requests_per_company=3,
+        send_without_note_on_quota=True,
+    )
+    engine = FresherOutreachEngine(
+        profile=JobProfile(keywords="Python, AI"),
+        outreach_cfg=cfg,
+        tracker=db,
+        llm=_PitchLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        user_id="usr_emp",
+        profile_dir=tmp_path / "pw_emp",
+    )
+
+    state = {"url": "", "visited": [], "clicked_emp": False}
+    fake_page = MagicMock()
+
+    def _goto(url, **_kw):
+        state["url"] = url
+        state["visited"].append(url)
+        fake_page.url = url
+
+    fake_page.goto.side_effect = _goto
+
+    def make_btn(name):
+        b = MagicMock()
+        b.is_visible.return_value = True
+        b.get_attribute.return_value = f"Invite {name} to connect"
+        return b
+
+    emp_search_btns = [make_btn("Jane CoFounder"), make_btn("Sam Engineer"), make_btn("Kiran Builder")]
+    emp_list_loc = MagicMock()
+    emp_list_loc.count.return_value = len(emp_search_btns)
+    emp_list_loc.nth.side_effect = lambda i: emp_search_btns[i]
+
+    emp_count_link = MagicMock()
+    emp_count_link.count.return_value = 1
+    emp_count_link.get_attribute.return_value = 'https://www.linkedin.com/search/results/people/?currentCompany=%5B"9999"%5D'
+
+    def _click_emp(**_kw):
+        state["clicked_emp"] = True
+        _goto('https://www.linkedin.com/search/results/people/?currentCompany=%5B"9999"%5D')
+
+    emp_count_link.click.side_effect = _click_emp
+
+    modal = MagicMock()
+    modal.inner_text.return_value = "Add a note to your invitation"
+    note_btn = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True), is_enabled=MagicMock(return_value=True))
+    textarea = MagicMock(count=MagicMock(return_value=1))
+    send_btn = MagicMock(count=MagicMock(return_value=1), is_enabled=MagicMock(return_value=True))
+    modal.locator.side_effect = lambda sel: MagicMock(
+        first=note_btn if "Add a note" in sel else (textarea if "textarea" in sel else send_btn),
+        count=MagicMock(return_value=0),
+    )
+
+    def page_loc(sel):
+        if "currentCompany" in sel and "search/results/people" in sel:
+            m = MagicMock()
+            m.first = emp_count_link if "/people/" in state["url"] or state["url"].endswith("/agentphone/") else MagicMock(count=MagicMock(return_value=0))
+            return m
+        if "Invite " in sel:
+            if "/search/results/people/?currentCompany=" in state["url"]:
+                return emp_list_loc
+            return MagicMock(count=MagicMock(return_value=0))
+        m = MagicMock()
+        m.count.return_value = 0
+        if "dialog:visible" in sel:
+            m.first = modal
+        return m
+
+    fake_page.locator.side_effect = page_loc
+
+    sent = engine.outreach_company(
+        fake_page,
+        {
+            "company_name": "AgentPhone",
+            "linkedin_url": "https://www.linkedin.com/company/agentphone/",
+            "funding_round": "Pre-Seed",
+        },
+    )
+    assert state["clicked_emp"] is True
+    assert sent == 3
+    logs = db.list_fresher_outreach_logs("AgentPhone", user_id="usr_emp")
+    assert {r["person_name"] for r in logs} == {"Jane CoFounder", "Sam Engineer", "Kiran Builder"}
+
+
+def test_fresher_outreach_opens_profile_more_connect_when_cards_show_follow_or_message(tmp_path):
+    class _PitchLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="Hi Loic, congrats on Coprod! Looking for an Engineering Internship.")
+
+    db = JobTrackerDB(tmp_path / "more_conn.db")
+    rec = RunRecorder.create(tmp_path / "runs", "More connect fallback")
+    cfg = FresherOutreachConfig(
+        target_roles=["Founder / CEO / CTO"],
+        requests_per_company=2,
+        send_without_note_on_quota=True,
+    )
+    engine = FresherOutreachEngine(
+        profile=JobProfile(keywords="Python, Robotics"),
+        outreach_cfg=cfg,
+        tracker=db,
+        llm=_PitchLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        user_id="usr_coprod",
+        profile_dir=tmp_path / "pw_coprod",
+    )
+
+    state = {"url": "", "prof_url": "", "more_clicked": False}
+    fake_page = MagicMock()
+    prof_page = MagicMock()
+    fake_page.context.new_page.return_value = prof_page
+
+    def _goto_main(url, **_kw):
+        state["url"] = url
+        fake_page.url = url
+
+    fake_page.goto.side_effect = _goto_main
+
+    emp_count_link = MagicMock()
+    emp_count_link.count.return_value = 1
+    emp_count_link.get_attribute.return_value = 'https://www.linkedin.com/search/results/people/?currentCompany=%5B"101781384"%5D'
+    emp_count_link.click.side_effect = lambda **_kw: _goto_main(
+        'https://www.linkedin.com/search/results/people/?currentCompany=%5B"101781384"%5D'
+    )
+
+    def _main_evaluate(script, *_a):
+        if "/in/" in str(script):
+            if "currentCompany" in state["url"]:
+                return [
+                    {"name": "Loïc Delineau", "href": "https://www.linkedin.com/in/loicdelineau", "cardText": "Building coprod Inc."},
+                    {"name": "Vincent Nguyen", "href": "https://www.linkedin.com/in/tvvincent-nguyen", "cardText": "CTO @ coprod"},
+                ]
+            return []
+        return {}
+
+    fake_page.evaluate.side_effect = _main_evaluate
+
+    def main_loc(sel):
+        m = MagicMock()
+        m.count.return_value = 0
+        if "currentCompany" in sel and "search/results/people" in sel:
+            m.first = emp_count_link if ("/people/" in state["url"] or state["url"].endswith("/coprod-inc/")) else MagicMock(count=MagicMock(return_value=0))
+        return m
+
+    fake_page.locator.side_effect = main_loc
+
+    # Profile page has NO direct Connect button, only More -> Connect dropdown item
+    prof_page.goto.side_effect = lambda url, **_kw: state.__setitem__("prof_url", url)
+    more_btn = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True))
+    more_btn.click.side_effect = lambda **_kw: state.__setitem__("more_clicked", True)
+    menu_conn = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True))
+
+    modal = MagicMock()
+    modal.inner_text.return_value = "Add a note to your invitation"
+    note_btn = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True), is_enabled=MagicMock(return_value=True))
+    textarea = MagicMock(count=MagicMock(return_value=1))
+    send_btn = MagicMock(count=MagicMock(return_value=1), is_enabled=MagicMock(return_value=True))
+    modal.locator.side_effect = lambda sel: MagicMock(
+        first=note_btn if "Add a note" in sel else (textarea if "textarea" in sel else send_btn),
+        count=MagicMock(return_value=0),
+    )
+
+    def prof_loc(sel):
+        m = MagicMock()
+        m.count.return_value = 0
+        if sel == "main button:visible":
+            filtered = MagicMock()
+            filtered.first = more_btn
+            m.filter.return_value = filtered
+        elif "More" in sel:
+            m.first = more_btn
+        elif "[role='menu']" in sel:
+            m.first = menu_conn
+        elif "dialog:visible" in sel:
+            m.first = modal
+        else:
+            m.first = MagicMock(count=MagicMock(return_value=0))
+        return m
+
+    prof_page.locator.side_effect = prof_loc
+
+    sent = engine.outreach_company(
+        fake_page,
+        {
+            "company_name": "Coprod",
+            "linkedin_url": "https://www.linkedin.com/company/coprod-inc/",
+            "funding_round": "Seed",
+        },
+    )
+    assert sent == 2
+    assert state["more_clicked"] is True
+    logs = db.list_fresher_outreach_logs("Coprod", user_id="usr_coprod")
+    assert {r["person_name"] for r in logs} == {"Loïc Delineau", "Vincent Nguyen"}
+
+
+def test_discovery_auto_selects_all_even_in_review_and_autopilot_ignores_old_unchecked(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from datetime import datetime, timedelta, timezone
+    import desktop_agent.jobs.fresher_outreach as fo_mod
+
+    now = datetime.now(timezone.utc)
+    recent_rfc = (now - timedelta(days=2)).strftime("%a, %d %b %Y %H:%M:%S +0000")
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Startup News</title>
+      <item>
+        <title>BeamPulse AI raises $3M Seed round</title>
+        <link>https://example.com/beampulse</link>
+        <description>AI workflow startup</description>
+        <pubDate>{recent_rfc}</pubDate>
+      </item>
+    </channel></rss>"""
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text='{"companies":[{"idx":0,"company_name":"BeamPulse AI","funding_round":"Seed","amount":"$3M","location":"India","sector":"AI SaaS","fit_score":85}]}')
+
+    db = JobTrackerDB(tmp_path / "auto_sel.db")
+    review_cfg = FresherOutreachConfig(outreach_mode="review", min_fit_score=40)
+    res_rev = discover_funded_companies(
+        llm=_DummyLLM(),
+        tracker=db,
+        profile=JobProfile(keywords="Python, AI"),
+        cfg=review_cfg,
+        user_id="usr_rev",
+        fetcher=lambda _u: rss_xml,
+    )
+    assert len(res_rev) == 1
+    assert res_rev[0]["approved"] is True
+
+    # Auto-Pilot still contacts discovered startups even if an earlier DB row had approved=False
+    db.upsert_funded_company(
+        company_name="Aries Global",
+        user_id="usr_auto",
+        linkedin_url="https://www.linkedin.com/company/aries-global/",
+        fit_score=90,
+        approved=False,
+        status="discovered",
+    )
+    rec = RunRecorder.create(tmp_path / "runs", "Autopilot")
+    auto_cfg = FresherOutreachConfig(outreach_mode="auto", max_companies_per_run=1, min_fit_score=40)
+    engine = FresherOutreachEngine(
+        profile=JobProfile(keywords="Python"),
+        outreach_cfg=auto_cfg,
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        user_id="usr_auto",
+        profile_dir=tmp_path / "pw_auto",
+    )
+    fake_page = MagicMock()
+    fake_page.url = "https://www.linkedin.com/feed/"
+    fake_page.locator.return_value.count.return_value = 0
+    fake_ctx = MagicMock()
+    fake_ctx.pages = [fake_page]
+
+    class _FakePW:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(fo_mod, "linux_xvfb_display", lambda start_openbox=False: nullcontext(None))
+    monkeypatch.setattr(fo_mod, "sync_playwright", lambda: _FakePW())
+    monkeypatch.setattr(fo_mod, "launch_persistent_browser", lambda *a, **kw: fake_ctx)
+    monkeypatch.setattr(engine, "outreach_company", lambda _p, c: 1 if c["company_name"] == "Aries Global" else 0)
+
+    out = engine.run_once()
+    assert out == {"companies_processed": 1, "invites_sent": 1}

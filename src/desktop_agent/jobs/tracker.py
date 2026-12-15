@@ -92,6 +92,8 @@ class FresherOutreachConfig(BaseModel):
     """Per-user settings for discovering recently funded/founded startups and requesting internships."""
 
     locations: str = "India, Remote"
+    preferred_industries: str = "Software, AI, SaaS, FinTech, Cloud"
+    job_preference: str = ""
     funding_window_days: int = 30
     funding_stages: list[str] = Field(
         default_factory=lambda: ["Pre-Seed", "Seed", "Series A", "Newly Founded"]
@@ -104,7 +106,7 @@ class FresherOutreachConfig(BaseModel):
     send_without_note_on_quota: bool = True
     ai_personalize_note: bool = True
     max_companies_per_run: int = 5
-    requests_per_company: int = 4
+    requests_per_company: int = 10
     min_fit_score: int = 40
     note_template: str = (
         "Hi {name}, congrats on {company}'s {funding_info}! I'm a fresher skilled in {skills} "
@@ -651,7 +653,8 @@ class JobTrackerDB:
                         source_url = COALESCE(NULLIF(?, ''), source_url),
                         fit_score = CASE WHEN ? > fit_score THEN ? ELSE fit_score END,
                         fit_reason = COALESCE(NULLIF(?, ''), fit_reason),
-                        hr_email = COALESCE(NULLIF(?, ''), hr_email)
+                        hr_email = COALESCE(NULLIF(?, ''), hr_email),
+                        approved = CASE WHEN ? = 1 AND status = 'discovered' THEN 1 ELSE approved END
                     WHERE id = ?
                     """,
                     (
@@ -668,6 +671,7 @@ class JobTrackerDB:
                         int(fit_score),
                         fit_reason,
                         hr_email,
+                        1 if approved else 0,
                         int(existing["id"]),
                     ),
                 )

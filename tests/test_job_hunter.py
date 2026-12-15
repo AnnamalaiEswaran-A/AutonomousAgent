@@ -1339,3 +1339,84 @@ def test_send_linkedin_referrals_searches_managers_lead_and_tops_up_with_normal_
     assert {r["person_name"] for r in refs} == {"Alice Manager", "Bob Normal", "Carol Normal", "Dave Normal"}
     assert [r["role_category"] for r in refs].count("Managers / Lead") == 1
     assert [r["role_category"] for r in refs].count("Company Employee") == 3
+
+
+def test_job_hunter_referrals_use_more_connect_and_sdui_note_fallback(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="{}")
+
+    db = JobTrackerDB(tmp_path / "jh_more.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Job hunter more connect")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(enable_referrals=True, referrals_per_company=2, referral_targets=["HR / Recruiter"]),
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_jh_more",
+    )
+
+    state = {"url": "", "more_clicked": False}
+    fake_page = MagicMock()
+    prof_page = MagicMock()
+    fake_page.context.new_page.return_value = prof_page
+    fake_page.goto.side_effect = lambda url, **_kw: state.__setitem__("url", url)
+    fake_page.locator.return_value.count.return_value = 0
+
+    def _main_eval(script, *_a):
+        if "/in/" in str(script) and "keywords=HR" in state["url"]:
+            return [
+                {"name": "Nisha HR", "href": "https://www.linkedin.com/in/nishahr", "cardText": "Technical Recruiter"},
+                {"name": "Arun Lead", "href": "https://www.linkedin.com/in/arunlead", "cardText": "Engineering Lead"},
+            ]
+        return []
+
+    fake_page.evaluate.side_effect = _main_eval
+
+    more_btn = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True))
+    more_btn.click.side_effect = lambda **_kw: state.__setitem__("more_clicked", True)
+    menu_conn = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True))
+
+    modal = MagicMock()
+    modal.inner_text.return_value = "Add a note to your invitation"
+    note_btn = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True), is_enabled=MagicMock(return_value=True))
+    textbox = MagicMock(count=MagicMock(return_value=1))
+    send_btn = MagicMock(count=MagicMock(return_value=1), is_enabled=MagicMock(return_value=True))
+    modal.locator.side_effect = lambda sel: MagicMock(
+        first=note_btn if "Add a note" in sel else (textbox if "contenteditable" in sel else send_btn),
+        count=MagicMock(return_value=0),
+    )
+
+    def prof_loc(sel):
+        m = MagicMock()
+        m.count.return_value = 0
+        if sel == "main button:visible":
+            filt = MagicMock()
+            filt.first = more_btn
+            m.filter.return_value = filt
+        elif "More actions" in sel:
+            m.first = more_btn
+        elif "[role='menu']" in sel:
+            m.first = menu_conn
+        elif "dialog:visible" in sel:
+            m.first = modal
+        else:
+            m.first = MagicMock(count=MagicMock(return_value=0))
+        return m
+
+    prof_page.locator.side_effect = prof_loc
+
+    sent = hunter._send_linkedin_referrals(fake_page, "https://www.linkedin.com/company/acme/", "Acme", ".NET Dev")
+    assert sent == 2
+    assert state["more_clicked"] is True
+    refs = db.list_referrals("Acme")
+    assert {r["person_name"] for r in refs} == {"Nisha HR", "Arun Lead"}
