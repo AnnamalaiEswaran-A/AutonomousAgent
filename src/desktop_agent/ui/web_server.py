@@ -98,9 +98,13 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     .ask-box h4 { margin:0 0 6px 0; color:#c7d2fe; }
     .qr-box { text-align:center; padding-top:6px; }
     .qr-url { font-size:11px; color:var(--muted); word-break:break-all; margin:8px 0; }
-    .tabs { display:flex; gap:8px; padding:12px 24px 0 24px; max-width:1440px; margin:0 auto; overflow-x:auto; }
-    .tab-btn { background:#131a2e; border:1px solid var(--border); color:var(--muted); border-radius:10px; padding:9px 16px; cursor:pointer; font-weight:600; white-space:nowrap; transition:all .2s ease; box-shadow:none; }
+    .tabs { display:flex; gap:8px; padding:12px 24px 0 24px; max-width:1440px; margin:0 auto; overflow-x:auto; overflow-y:visible; }
+    .tab-btn { position:relative; background:#131a2e; border:1px solid var(--border); color:var(--muted); border-radius:10px; padding:9px 16px; cursor:pointer; font-weight:600; white-space:nowrap; transition:all .2s ease; box-shadow:none; }
     .tab-btn.active { background:linear-gradient(135deg, #0284c7, #0ea5e9); color:#fff; border-color:transparent; box-shadow:0 4px 14px rgba(14, 165, 233, 0.25); }
+    .tab-info-icon { display:inline-flex; align-items:center; justify-content:center; width:16px; height:16px; margin-left:6px; border-radius:999px; font-size:10px; font-weight:700; background:rgba(148,163,184,0.22); color:inherit; vertical-align:middle; }
+    .tab-explain { max-width:1440px; margin:10px auto 0 auto; padding:0 24px; }
+    .tab-explain-inner { background:rgba(18, 25, 44, 0.88); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:10px; padding:9px 14px; font-size:12.5px; color:#cbd5e1; line-height:1.45; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
+    .tab-explain-inner strong { color:var(--accent); }
     .tab-panel { display:none; }
     .tab-panel.active { display:grid; grid-template-columns: 410px 1fr; gap:16px; padding:14px 24px 28px 24px; max-width:1440px; width:100%; margin:0 auto; animation:cardEnter .24s ease-out; }
     .tab-panel.active > *, #jobsLeftCol, #jobsRightCol, #fresherLeftCol, #fresherRightCol { min-width:0; max-width:100%; }
@@ -164,9 +168,13 @@ _DESKTOP_HTML = """<!DOCTYPE html>
   </header>
 
   <div class="tabs">
-    <button id="tabBtnAgent" class="tab-btn active" onclick="switchTab('agent')">Desktop Agent</button>
-    <button id="tabBtnJobs" class="tab-btn" onclick="switchTab('jobs')">Job Hunter (LinkedIn & Naukri)</button>
-    <button id="tabBtnFresher" class="tab-btn" onclick="switchTab('fresher')">Fresher Startups</button>
+    <button id="tabBtnAgent" class="tab-btn active" onclick="switchTab('agent')" title="Run general autonomous OS/desktop tasks with live screen preview and QR mobile companion for Q&A.">Desktop Agent<span class="tab-info-icon" aria-hidden="true">?</span></button>
+    <button id="tabBtnJobs" class="tab-btn" onclick="switchTab('jobs')" title="Automatically score JDs against your resume, apply to LinkedIn Easy Apply & Naukri jobs all day, extract HR emails, and send referral requests.">Job Hunter (LinkedIn & Naukri)<span class="tab-info-icon" aria-hidden="true">?</span></button>
+    <button id="tabBtnFresher" class="tab-btn" onclick="switchTab('fresher')" title="Discover recently funded or newly founded startups matching your industry & job preference, and send personalized LinkedIn internship/referral invites to Founders, Managers & Employees.">Startup Outreach<span class="tab-info-icon" aria-hidden="true">?</span></button>
+  </div>
+
+  <div class="tab-explain">
+    <div id="tabExplainBanner" class="tab-explain-inner"></div>
   </div>
 
   <div style="max-width:1440px;margin:12px auto 0 auto;padding:0 24px;">
@@ -561,7 +569,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;">
           <h3 style="margin:0;font-size:15px;">2B. Live Outreach Logs &amp; Browser Preview</h3>
           <div class="row">
-            <button class="secondary" style="font-size:12px;padding:6px 10px;" onclick="openFullscreenPreview('fresherScreenPreview', 'Fresher Startups — Live Browser')">View Full Screen</button>
+            <button class="secondary" style="font-size:12px;padding:6px 10px;" onclick="openFullscreenPreview('fresherScreenPreview', 'Startup Outreach — Live Browser')">View Full Screen</button>
           </div>
         </div>
         <div class="split-live">
@@ -572,7 +580,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           <div class="split-pane">
             <strong style="font-size:12px;color:#cbd5e1;margin-bottom:4px;">Live Chrome Window</strong>
             <div id="fresherBrowserUrl" style="font-size:11px;color:var(--muted);word-break:break-all;margin-bottom:4px;"></div>
-            <img id="fresherScreenPreview" class="preview" style="display:none" alt="Fresher outreach live view" onclick="openFullscreenPreview('fresherScreenPreview', 'Fresher Startups — Live Browser')" />
+            <img id="fresherScreenPreview" class="preview" style="display:none" alt="Startup outreach live view" onclick="openFullscreenPreview('fresherScreenPreview', 'Startup Outreach — Live Browser')" />
           </div>
         </div>
       </section>
@@ -890,6 +898,28 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       if (sec === 'tracker') loadJobTracker();
     }
 
+    const TAB_EXPLANATIONS = {
+      agent: {
+        name: 'Desktop Agent',
+        text: 'Executes any natural-language task directly on your desktop & apps with live logs, screenshot streaming, and mobile QR Q&A whenever input is needed.'
+      },
+      jobs: {
+        name: 'Job Hunter (LinkedIn & Naukri)',
+        text: 'Matches JDs against your resume & experience, auto-applies to LinkedIn Easy Apply & Naukri jobs, extracts HR emails, and sends referral requests to company employees.'
+      },
+      fresher: {
+        name: 'Startup Outreach',
+        text: 'Discovers recently funded or newly founded startups matching your industry, location & role preference, and sends personalized LinkedIn internship/connection requests to Founders, Managers & Employees.'
+      }
+    };
+
+    function renderTabExplanation(tab) {
+      const box = document.getElementById('tabExplainBanner');
+      if (!box) return;
+      const info = TAB_EXPLANATIONS[tab] || TAB_EXPLANATIONS.agent;
+      box.innerHTML = `<div><strong>${info.name}:</strong> ${info.text}</div><span class="badge">Hover any tab for details</span>`;
+    }
+
     function switchTab(tab) {
       document.getElementById('tabBtnAgent').classList.toggle('active', tab === 'agent');
       document.getElementById('tabBtnJobs').classList.toggle('active', tab === 'jobs');
@@ -897,6 +927,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       document.getElementById('panelAgent').classList.toggle('active', tab === 'agent');
       document.getElementById('panelJobs').classList.toggle('active', tab === 'jobs');
       document.getElementById('panelFresher').classList.toggle('active', tab === 'fresher');
+      renderTabExplanation(tab);
       if (tab === 'jobs') {
         loadJobProfile();
         loadJobTracker();
@@ -907,6 +938,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         switchFresherSection(activeFresherSec);
       }
     }
+    renderTabExplanation('agent');
 
     let activeFresherSec = window.innerWidth <= 900 ? 'setup' : 'all';
     function switchFresherSection(sec) {

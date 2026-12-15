@@ -325,7 +325,9 @@ def test_web_api_fresher_endpoints(tmp_path, monkeypatch):
 
     home = client.get("/")
     assert home.status_code == 200
-    assert "Fresher Startups" in home.text
+    assert "Startup Outreach" in home.text
+    assert 'id="tabExplainBanner"' in home.text
+    assert 'id="tabBtnAgent"' in home.text and "title=" in home.text
     assert 'id="fIndustries"' in home.text
     assert 'id="fJobPref"' in home.text
     # Primary outreach buttons sit directly ON TOP of the fresherLog window
