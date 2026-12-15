@@ -261,7 +261,7 @@ _GENERIC_ROLE_WORDS = {
     "lead", "intern", "trainee", "specialist", "consultant", "analyst",
 }
 _UNRELATED_TITLE_RE = re.compile(
-    r"\b(?:talent\s+acquisition|recruiter|hr|human\s+resources|sales\s+executive|business\s+development|telecaller|bpo|marketing|accountant|teacher|nurse|driver|delivery)\b",
+    r"\b(?:talent\s+acquisition|recruiter|hr|human\s+resources|sales\s+executive|sales\s+manager|regional\s+sales|area\s+sales|account\s+manager|territory\s+manager|inside\s+sales|field\s+sales|marketing\s+manager|relationship\s+manager|store\s+manager|business\s+development|telecaller|bpo|marketing|accountant|teacher|nurse|driver|delivery)\b",
     re.IGNORECASE,
 )
 _COMPANY_SUFFIXES = {
@@ -466,10 +466,14 @@ def evaluate_job_match(
         title_has_skill = any(_text_has_token(title_lower, tok) for tok in specific_skills)
         if not title_has_skill and _UNRELATED_TITLE_RE.search(title_lower):
             return False, f"Irrelevant role title: {job_title}"
-        # If JD text is actually present, verify overlap with keywords or resume skills
-        if jd_clean and not any(_text_has_token(haystack, tok) for tok in specific_skills):
-            if not (role_words and any(_text_has_token(title_lower, rw) for rw in role_words)):
-                return False, f"Irrelevant job (no matching resume/keyword skills)"
+        # If JD text is present, verify overlap with keywords or resume skills;
+        # if JD text is missing/too short, require skill or role match in the title itself.
+        if jd_clean:
+            if not any(_text_has_token(haystack, tok) for tok in specific_skills):
+                if not (role_words and any(_text_has_token(title_lower, rw) for rw in role_words)):
+                    return False, f"Irrelevant job (no matching resume/keyword skills)"
+        elif not title_has_skill and not (role_words and any(_text_has_token(title_lower, rw) for rw in role_words)):
+            return False, f"No matching skills in title (JD text unavailable)"
     elif role_words and jd_clean:
         if not any(_text_has_token(haystack, tok) for tok in role_words):
             return False, f"Irrelevant job (no role match for '{profile.keywords}')"
@@ -575,10 +579,23 @@ Return STRICT JSON ONLY:
         except Exception:
             pass
 
+    min_threshold = int(getattr(profile, "min_match_score", 50) or 50)
     ok, fb_reason = evaluate_job_match(job_title, jd_clean, profile, listed_exp=listed_exp)
     if ok:
         skills = [sk for sk in _extract_profile_skills(profile) if _text_has_token(f"{job_title}\n{jd_clean}".lower(), sk)]
-        heuristic_score = min(90, 60 + len(skills) * 8) if skills else 65
+        if skills:
+            heuristic_score = min(90, 55 + len(skills) * 8)
+        elif len(jd_clean) >= 40:
+            heuristic_score = 55
+        else:
+            heuristic_score = 40
+        if heuristic_score < min_threshold:
+            return {
+                "ok": False,
+                "score": heuristic_score,
+                "reason": f"Low resume match score {heuristic_score}/100 (< {min_threshold}) — {fb_reason}",
+                "matched_skills": skills,
+            }
         return {"ok": True, "score": heuristic_score, "reason": f"Score {heuristic_score}/100 — {fb_reason}", "matched_skills": skills}
     return {"ok": False, "score": 0, "reason": fb_reason, "matched_skills": []}
 
@@ -1898,8 +1915,9 @@ Return STRICT JSON ONLY:
                         const minLeft = isView ? 0 : 460;
                         for (const h of document.querySelectorAll('h1, h2, a[href*="/jobs/view/"]')) {
                             const r = h.getBoundingClientRect();
-                            if (r.left >= minLeft && r.top > 100 && h.innerText.trim()) {
-                                title = h.innerText.trim().split('\n')[0];
+                            const t = (h.innerText || '').trim().split('\n')[0].trim();
+                            if (r.left >= minLeft && r.top > 100 && r.width > 20 && r.height > 10 && t && !/^\d+\s+notifications?$/i.test(t)) {
+                                title = t;
                                 break;
                             }
                         }

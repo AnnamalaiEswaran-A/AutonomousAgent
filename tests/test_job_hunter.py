@@ -1067,3 +1067,44 @@ def test_never_apply_or_refer_to_current_company(tmp_path):
     assert hunter._hunt_naukri(nk_page, 0) == 0
     nk_page.context.new_page.assert_not_called()
     assert any("Skipped current company Naukri job" in m for m in logs)
+
+
+def test_min_match_score_enforced_in_heuristic_fallback_and_sales_blocked():
+    from desktop_agent.jobs.playwright_hunter import score_job_with_ai
+    from desktop_agent.llm.base import BaseLLMClient
+
+    class _FailLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            raise RuntimeError("AI down")
+
+    profile = JobProfile(
+        keywords=".NET, C#, SQL, React",
+        experience_years="2",
+        min_match_score=75,
+        resume_text="2 years experience building .NET Core APIs, C#, SQL Server, React.",
+    )
+    # 1 matching skill only -> 63/100 (< 75 threshold -> must reject!)
+    res_63 = score_job_with_ai(
+        _FailLLM(),
+        "Cloud Migration Engineer",
+        "Beyondsoft",
+        "Looking for someone with general cloud migration knowledge and some SQL reporting.",
+        profile,
+    )
+    assert res_63["ok"] is False
+    assert res_63["score"] < 75
+
+    # Unrelated sales manager title -> rejected even if JD empty
+    res_sales = score_job_with_ai(_FailLLM(), "Regional Sales Manager", "AxxonSoft", "", profile)
+    assert res_sales["ok"] is False
+
+    # 3+ matching skills -> >= 79/100 (>= 75 threshold -> allowed!)
+    res_high = score_job_with_ai(
+        _FailLLM(),
+        "Full Stack .NET Engineer",
+        "Contoso",
+        "2+ years in .NET, C#, SQL, and React web development.",
+        profile,
+    )
+    assert res_high["ok"] is True
+    assert res_high["score"] >= 75
