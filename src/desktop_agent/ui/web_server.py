@@ -21,10 +21,11 @@ from pydantic import BaseModel
 
 from desktop_agent.config import AppConfig, load_config
 from desktop_agent.core.safety import SafetyController
+from desktop_agent.jobs.fresher_outreach import FresherOutreachRunner
 from desktop_agent.jobs.remote_login import RemoteBrowserLoginSession
 from desktop_agent.jobs.resume import extract_current_company_from_resume, extract_resume_text
 from desktop_agent.jobs.scheduler import FullDayJobHunter
-from desktop_agent.jobs.tracker import JobProfile, JobTrackerDB
+from desktop_agent.jobs.tracker import FresherOutreachConfig, JobProfile, JobTrackerDB
 from desktop_agent.logging_utils import format_event_human, get_run_owner, list_runs, load_run_events
 
 
@@ -102,7 +103,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     .tab-btn.active { background:linear-gradient(135deg, #0284c7, #0ea5e9); color:#fff; border-color:transparent; box-shadow:0 4px 14px rgba(14, 165, 233, 0.25); }
     .tab-panel { display:none; }
     .tab-panel.active { display:grid; grid-template-columns: 410px 1fr; gap:16px; padding:14px 24px 28px 24px; max-width:1440px; width:100%; margin:0 auto; animation:cardEnter .24s ease-out; }
-    .tab-panel.active > *, #jobsLeftCol, #jobsRightCol { min-width:0; max-width:100%; }
+    .tab-panel.active > *, #jobsLeftCol, #jobsRightCol, #fresherLeftCol, #fresherRightCol { min-width:0; max-width:100%; }
     .card { width:100%; max-width:100%; min-width:0; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; box-shadow:0 8px 24px rgba(2, 6, 23, 0.35); transition:border-color .22s ease, transform .22s ease, box-shadow .22s ease; }
     .jobs-subnav { grid-column: 1 / -1; display:flex; gap:8px; overflow-x:auto; padding:6px; background:rgba(18, 25, 44, 0.9); border:1px solid var(--border); border-radius:12px; scrollbar-width:none; }
     .jobs-subnav::-webkit-scrollbar { display:none; }
@@ -165,6 +166,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
   <div class="tabs">
     <button id="tabBtnAgent" class="tab-btn active" onclick="switchTab('agent')">Desktop Agent</button>
     <button id="tabBtnJobs" class="tab-btn" onclick="switchTab('jobs')">Job Hunter (LinkedIn & Naukri)</button>
+    <button id="tabBtnFresher" class="tab-btn" onclick="switchTab('fresher')">Fresher Startups</button>
   </div>
 
   <div style="max-width:1440px;margin:12px auto 0 auto;padding:0 24px;">
@@ -438,12 +440,185 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
+  <div id="panelFresher" class="tab-panel">
+    <div class="jobs-subnav" role="tablist" aria-label="Fresher Outreach Sections">
+      <button class="ftab-btn jtab-btn" data-ftab="setup" onclick="switchFresherSection('setup')">1. Discovery &amp; Rules</button>
+      <button class="ftab-btn jtab-btn" data-ftab="live" onclick="switchFresherSection('live')">2. Startups &amp; Live</button>
+      <button class="ftab-btn jtab-btn" data-ftab="tracker" onclick="switchFresherSection('tracker')">3. Outreach Tracker</button>
+      <button class="ftab-btn jtab-btn" data-ftab="all" onclick="switchFresherSection('all')">All Cards</button>
+    </div>
+
+    <div id="fresherLeftCol">
+      <section class="card" data-fsec="setup">
+        <h3 class="card-title">
+          <span>1. Recently Funded &amp; Founded Discovery</span>
+          <span class="badge">Free Feeds + AI</span>
+        </h3>
+        <p class="card-sub">Find startups that just raised funding or launched recently — before formal intern roles hit job boards. Make sure LinkedIn is signed in on the Job Hunter Login tab.</p>
+        <label>Preferred Startup Locations (per user)</label>
+        <input id="fLoc" type="text" value="India, Remote" placeholder="e.g. India, Bengaluru, Remote, US" />
+        <div class="field-grid">
+          <div>
+            <label>Funding / Launch Window</label>
+            <select id="fWindow">
+              <option value="7">Last 7 days</option>
+              <option value="14">Last 14 days</option>
+              <option value="30" selected>Last 30 days</option>
+              <option value="60">Last 60 days</option>
+              <option value="90">Last 90 days</option>
+            </select>
+          </div>
+          <div>
+            <label>Min Fit Score (%)</label>
+            <input id="fMinFit" type="number" min="0" max="100" value="40" />
+          </div>
+        </div>
+        <label>Target Startup Stages</label>
+        <div class="chk-row">
+          <label><input id="fStagePre" type="checkbox" checked /> Pre-Seed</label>
+          <label><input id="fStageSeed" type="checkbox" checked /> Seed</label>
+          <label><input id="fStageSerA" type="checkbox" checked /> Series A</label>
+          <label><input id="fStageNew" type="checkbox" checked /> Newly Founded</label>
+        </div>
+        <label>Outreach Mode</label>
+        <select id="fMode">
+          <option value="auto" selected>Auto-Pilot (Discover &amp; Send Automatically)</option>
+          <option value="review">Review Shortlist First (Send Only Checked Startups)</option>
+        </select>
+      </section>
+
+      <section class="card" data-fsec="setup">
+        <h3 class="card-title">
+          <span>2. Internship Pitch &amp; LinkedIn Controls</span>
+          <span class="badge">Outreach</span>
+        </h3>
+        <label>People Priority Order (LinkedIn Company Tab)</label>
+        <div class="chk-row">
+          <label><input id="fRoleFounder" type="checkbox" checked /> Founder / CEO / CTO</label>
+          <label><input id="fRoleManager" type="checkbox" checked /> Managers / Lead</label>
+          <label><input id="fRoleHr" type="checkbox" checked /> HR / Recruiter</label>
+          <label><input id="fRoleEmp" type="checkbox" checked /> Same Role / Normal Employee</label>
+        </div>
+        <label>Extra Role Keywords (comma-separated, optional)</label>
+        <input id="fExtraKw" type="text" placeholder="e.g. Engineering Manager, Tech Lead, Architect" />
+        <div class="field-grid">
+          <div>
+            <label>Max Startups / Run</label>
+            <input id="fMaxCompanies" type="number" min="1" max="30" value="5" />
+          </div>
+          <div>
+            <label>Requests / Startup</label>
+            <input id="fReqPerComp" type="number" min="1" max="15" value="4" />
+          </div>
+        </div>
+        <div class="chk-row">
+          <label><input id="fSendNoNote" type="checkbox" checked /> Send without quote if LinkedIn free note quota is reached</label>
+          <label><input id="fAiNote" type="checkbox" checked /> AI personalize note with funding details</label>
+        </div>
+        <label>Fallback Internship Note Template (&le; 295 chars)</label>
+        <textarea id="fNoteTpl" rows="3"></textarea>
+        <div class="row" style="flex-wrap:wrap;">
+          <button class="secondary" onclick="saveFresherConfig()">Save Settings</button>
+          <button class="secondary" onclick="discoverFresherStartups()">Discover Startups</button>
+          <button id="fStartBtn" onclick="startFresherOutreach()">Start Internship Outreach</button>
+          <button class="danger" onclick="stopFresherOutreach()">Stop</button>
+        </div>
+        <div id="fStatusMsg" style="margin-top:8px;font-size:12px;color:var(--muted);"></div>
+      </section>
+    </div>
+
+    <div id="fresherRightCol">
+      <section class="card" data-fsec="live">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;">
+          <h3 style="margin:0;font-size:15px;">Live Startup Discovery &amp; Browser Preview</h3>
+          <div class="row">
+            <span id="fresherRunBadge" class="badge">Idle</span>
+            <button class="secondary" style="font-size:12px;padding:6px 10px;" onclick="openFullscreenPreview('fresherScreenPreview', 'Fresher Startups — Live Browser')">View Full Screen</button>
+          </div>
+        </div>
+        <div class="split-live">
+          <div class="split-pane">
+            <strong style="font-size:12px;color:#cbd5e1;margin-bottom:6px;">Outreach Logs</strong>
+            <div id="fresherLog" class="log"></div>
+          </div>
+          <div class="split-pane">
+            <strong style="font-size:12px;color:#cbd5e1;margin-bottom:4px;">Live Chrome Window</strong>
+            <div id="fresherBrowserUrl" style="font-size:11px;color:var(--muted);word-break:break-all;margin-bottom:4px;"></div>
+            <img id="fresherScreenPreview" class="preview" style="display:none" alt="Fresher outreach live view" onclick="openFullscreenPreview('fresherScreenPreview', 'Fresher Startups — Live Browser')" />
+          </div>
+        </div>
+      </section>
+
+      <section class="card" data-fsec="live">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;">
+          <h3 style="margin:0;font-size:15px;">Recently Funded &amp; Founded Startups Queue</h3>
+          <div class="row" style="flex-wrap:wrap;">
+            <input id="fManualName" placeholder="Add company manually..." style="width:190px;margin:0;padding:7px 9px;" />
+            <input id="fManualUrl" placeholder="LinkedIn /company/... (optional)" style="width:200px;margin:0;padding:7px 9px;" />
+            <button class="secondary" style="padding:7px 10px;font-size:12px;" onclick="addManualStartup()">+ Add</button>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Send?</th>
+                <th>Company</th>
+                <th>Round / Amount</th>
+                <th>Location</th>
+                <th>Fit</th>
+                <th>Sent</th>
+                <th>Status</th>
+                <th>Source</th>
+              </tr>
+            </thead>
+            <tbody id="fresherCompaniesBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card" data-fsec="tracker">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;">
+          <h3 style="margin:0;font-size:15px;">Internship Requests Tracker</h3>
+          <div class="row">
+            <button class="secondary" onclick="loadFresherData()">Refresh</button>
+            <a href="/api/fresher/export.csv" style="color:var(--accent);font-size:13px;text-decoration:none;">Export CSV</a>
+          </div>
+        </div>
+        <div class="kpi-grid" style="grid-template-columns:repeat(4, 1fr);">
+          <div class="kpi"><small>Startups Found</small><strong id="fKpiFound">0</strong></div>
+          <div class="kpi"><small>Startups Contacted</small><strong id="fKpiContacted">0</strong></div>
+          <div class="kpi"><small>Invites Sent</small><strong id="fKpiInvites">0</strong></div>
+          <div class="kpi"><small>With Note</small><strong id="fKpiNotes">0</strong></div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Company</th>
+                <th>Person</th>
+                <th>Role Tier</th>
+                <th>Mode</th>
+                <th>Note Used</th>
+                <th>Profile</th>
+              </tr>
+            </thead>
+            <tbody id="fresherLogsBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+
   <script>
     const TOKEN = "__PAIR_TOKEN__";
     const logEl = document.getElementById('liveLog');
     const imgEl = document.getElementById('screenPreview');
     const hunterImgEl = document.getElementById('hunterScreenPreview');
     const hunterUrlEl = document.getElementById('hunterBrowserUrl');
+    const fresherImgEl = document.getElementById('fresherScreenPreview');
+    const fresherUrlEl = document.getElementById('fresherBrowserUrl');
     const badgeEl = document.getElementById('statusBadge');
 
     function addLog(text, color = '') {
@@ -473,17 +648,27 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       } else if (msg.type === 'hunter_cycle_started') {
         if (hunterUrlEl) hunterUrlEl.textContent = 'Launching browser...';
       } else if (msg.type === 'live_frame') {
-        if (msg.screenshot && msg.run_id && hunterImgEl) {
+        if (msg.screenshot && msg.run_id) {
           const liveSrc = `/api/runs/${msg.run_id}/${msg.screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
-          hunterImgEl.style.display = 'block';
-          hunterImgEl.src = liveSrc;
-          syncFullscreen('hunterScreenPreview', liveSrc, msg.url || msg.title || '');
+          if (hunterImgEl) {
+            hunterImgEl.style.display = 'block';
+            hunterImgEl.src = liveSrc;
+            syncFullscreen('hunterScreenPreview', liveSrc, msg.url || msg.title || '');
+          }
+          if (fresherImgEl) {
+            fresherImgEl.style.display = 'block';
+            fresherImgEl.src = liveSrc;
+            syncFullscreen('fresherScreenPreview', liveSrc, msg.url || msg.title || '');
+          }
         }
         if (hunterUrlEl && (msg.url || msg.title)) {
           hunterUrlEl.textContent = msg.url || msg.title;
         }
-      } else if (msg.type === 'observation') {
-        badgeEl.textContent = `Step ${msg.step}`;
+        if (fresherUrlEl && (msg.url || msg.title)) {
+          fresherUrlEl.textContent = msg.url || msg.title;
+        }
+      } else if (msg.type === 'observation' || msg.type === 'fresher_tracked') {
+        badgeEl.textContent = msg.step ? `Step ${msg.step}` : (badgeEl.textContent || 'Running');
         if (msg.screenshot && msg.run_id) {
           const srcUrl = `/api/runs/${msg.run_id}/${msg.screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
           imgEl.style.display = 'block';
@@ -494,9 +679,17 @@ _DESKTOP_HTML = """<!DOCTYPE html>
             hunterImgEl.src = srcUrl;
             syncFullscreen('hunterScreenPreview', srcUrl, msg.url || '');
           }
+          if (fresherImgEl) {
+            fresherImgEl.style.display = 'block';
+            fresherImgEl.src = srcUrl;
+            syncFullscreen('fresherScreenPreview', srcUrl, msg.url || '');
+          }
         }
         if (hunterUrlEl && msg.url) {
           hunterUrlEl.textContent = msg.url;
+        }
+        if (fresherUrlEl && msg.url) {
+          fresherUrlEl.textContent = msg.url;
         }
       } else if (msg.type === 'stopped') {
         badgeEl.textContent = 'Stopped';
@@ -524,9 +717,21 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           hd.textContent = msg.human;
           hLog.prepend(hd);
         }
+        const fLog = document.getElementById('fresherLog');
+        if (fLog) {
+          const fd = document.createElement('div');
+          fd.className = 'log-item';
+          if (col) fd.style.color = col;
+          fd.style.whiteSpace = 'pre-wrap';
+          fd.textContent = msg.human;
+          fLog.prepend(fd);
+        }
       }
       if (msg.type === 'job_tracked' || msg.type === 'hunter_cycle_started' || msg.type === 'hunter_waiting' || msg.type === 'hunter_stopped') {
         loadJobTracker();
+      }
+      if (msg.type === 'fresher_tracked' || msg.type === 'run_finished') {
+        loadFresherData();
       }
     }
 
@@ -553,9 +758,17 @@ _DESKTOP_HTML = """<!DOCTYPE html>
               hunterImgEl.src = syncSrc;
               syncFullscreen('hunterScreenPreview', syncSrc, msg.latest_browser_url || '');
             }
+            if (fresherImgEl) {
+              fresherImgEl.style.display = 'block';
+              fresherImgEl.src = syncSrc;
+              syncFullscreen('fresherScreenPreview', syncSrc, msg.latest_browser_url || '');
+            }
           }
           if (hunterUrlEl && msg.latest_browser_url) {
             hunterUrlEl.textContent = msg.latest_browser_url;
+          }
+          if (fresherUrlEl && msg.latest_browser_url) {
+            fresherUrlEl.textContent = msg.latest_browser_url;
           }
         } else {
           applyEvent(msg);
@@ -652,13 +865,215 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     function switchTab(tab) {
       document.getElementById('tabBtnAgent').classList.toggle('active', tab === 'agent');
       document.getElementById('tabBtnJobs').classList.toggle('active', tab === 'jobs');
+      document.getElementById('tabBtnFresher').classList.toggle('active', tab === 'fresher');
       document.getElementById('panelAgent').classList.toggle('active', tab === 'agent');
       document.getElementById('panelJobs').classList.toggle('active', tab === 'jobs');
+      document.getElementById('panelFresher').classList.toggle('active', tab === 'fresher');
       if (tab === 'jobs') {
         loadJobProfile();
         loadJobTracker();
         switchJobSection(activeJobSec);
+      } else if (tab === 'fresher') {
+        loadFresherConfig();
+        loadFresherData();
+        switchFresherSection(activeFresherSec);
       }
+    }
+
+    let activeFresherSec = window.innerWidth <= 900 ? 'setup' : 'all';
+    function switchFresherSection(sec) {
+      activeFresherSec = sec;
+      document.querySelectorAll('.ftab-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.ftab === sec);
+      });
+      document.querySelectorAll('#panelFresher [data-fsec]').forEach(card => {
+        const show = sec === 'all' || card.dataset.fsec === sec;
+        card.classList.toggle('jsec-hidden', !show);
+      });
+      const leftCol = document.getElementById('fresherLeftCol');
+      const rightCol = document.getElementById('fresherRightCol');
+      if (leftCol) leftCol.style.display = Array.from(leftCol.querySelectorAll('[data-fsec]')).some(c => !c.classList.contains('jsec-hidden')) ? 'block' : 'none';
+      if (rightCol) rightCol.style.display = Array.from(rightCol.querySelectorAll('[data-fsec]')).some(c => !c.classList.contains('jsec-hidden')) ? 'block' : 'none';
+      const panel = document.getElementById('panelFresher');
+      if (panel) panel.style.gridTemplateColumns = (sec === 'all' && window.innerWidth > 900) ? '420px 1fr' : '1fr';
+      if (sec === 'tracker') loadFresherData();
+    }
+
+    function collectFresherConfig() {
+      const stages = [];
+      if (document.getElementById('fStagePre').checked) stages.push('Pre-Seed');
+      if (document.getElementById('fStageSeed').checked) stages.push('Seed');
+      if (document.getElementById('fStageSerA').checked) stages.push('Series A');
+      if (document.getElementById('fStageNew').checked) stages.push('Newly Founded');
+      const target_roles = [];
+      if (document.getElementById('fRoleFounder').checked) target_roles.push('Founder / CEO / CTO');
+      if (document.getElementById('fRoleManager').checked) target_roles.push('Managers / Lead');
+      if (document.getElementById('fRoleHr').checked) target_roles.push('HR / Recruiter');
+      if (document.getElementById('fRoleEmp').checked) target_roles.push('Same Role / Normal Employee');
+      return {
+        locations: document.getElementById('fLoc').value.trim() || 'India, Remote',
+        funding_window_days: parseInt(document.getElementById('fWindow').value || '30', 10),
+        min_fit_score: parseInt(document.getElementById('fMinFit').value || '40', 10),
+        funding_stages: stages,
+        outreach_mode: document.getElementById('fMode').value || 'auto',
+        target_roles,
+        extra_keywords: document.getElementById('fExtraKw').value.trim(),
+        max_companies_per_run: parseInt(document.getElementById('fMaxCompanies').value || '5', 10),
+        requests_per_company: parseInt(document.getElementById('fReqPerComp').value || '4', 10),
+        send_without_note_on_quota: document.getElementById('fSendNoNote').checked,
+        ai_personalize_note: document.getElementById('fAiNote').checked,
+        note_template: document.getElementById('fNoteTpl').value.trim()
+      };
+    }
+
+    async function loadFresherConfig() {
+      const res = await fetch('/api/fresher/config', { headers:{'X-Agent-Token': TOKEN} });
+      if (!res.ok) return;
+      const c = await res.json();
+      document.getElementById('fLoc').value = c.locations || 'India, Remote';
+      document.getElementById('fWindow').value = String(c.funding_window_days || 30);
+      document.getElementById('fMinFit').value = String(c.min_fit_score ?? 40);
+      const stages = c.funding_stages || [];
+      document.getElementById('fStagePre').checked = stages.includes('Pre-Seed');
+      document.getElementById('fStageSeed').checked = stages.includes('Seed');
+      document.getElementById('fStageSerA').checked = stages.includes('Series A');
+      document.getElementById('fStageNew').checked = stages.includes('Newly Founded');
+      document.getElementById('fMode').value = c.outreach_mode || 'auto';
+      const roles = c.target_roles || [];
+      document.getElementById('fRoleFounder').checked = roles.includes('Founder / CEO / CTO');
+      document.getElementById('fRoleManager').checked = roles.includes('Managers / Lead');
+      document.getElementById('fRoleHr').checked = roles.includes('HR / Recruiter');
+      document.getElementById('fRoleEmp').checked = roles.some(r => r.includes('Normal') || r.includes('Same Role'));
+      document.getElementById('fExtraKw').value = c.extra_keywords || '';
+      document.getElementById('fMaxCompanies').value = String(c.max_companies_per_run || 5);
+      document.getElementById('fReqPerComp').value = String(c.requests_per_company || 4);
+      document.getElementById('fSendNoNote').checked = c.send_without_note_on_quota !== false;
+      document.getElementById('fAiNote').checked = c.ai_personalize_note !== false;
+      document.getElementById('fNoteTpl').value = c.note_template || '';
+    }
+
+    async function saveFresherConfig() {
+      const cfg = collectFresherConfig();
+      const res = await fetch('/api/fresher/config', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify(cfg)
+      });
+      const st = document.getElementById('fStatusMsg');
+      if (res.ok) {
+        if (st) st.textContent = 'Settings saved.';
+      } else {
+        alert(await res.text());
+      }
+    }
+
+    async function discoverFresherStartups() {
+      const st = document.getElementById('fStatusMsg');
+      if (st) st.textContent = 'Discovering recently funded & newly founded startups...';
+      await saveFresherConfig();
+      const res = await fetch('/api/fresher/discover', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify({
+          provider: document.getElementById('providerSelect').value,
+          model: document.getElementById('modelInput').value.trim()
+        })
+      });
+      if (!res.ok) {
+        if (st) st.textContent = '';
+        return alert(await res.text());
+      }
+      const data = await res.json();
+      if (st) st.textContent = `Discovery complete: ${(data.companies || []).length} startup(s) in list.`;
+      renderFresherData(data);
+    }
+
+    async function toggleStartupApprove(id, approved) {
+      await fetch(`/api/fresher/companies/${id}/approve`, {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify({ approved })
+      });
+    }
+
+    async function addManualStartup() {
+      const name = document.getElementById('fManualName').value.trim();
+      const linkedin_url = document.getElementById('fManualUrl').value.trim();
+      if (!name) return;
+      const res = await fetch('/api/fresher/companies/manual', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify({ company_name: name, linkedin_url })
+      });
+      if (!res.ok) return alert(await res.text());
+      document.getElementById('fManualName').value = '';
+      document.getElementById('fManualUrl').value = '';
+      loadFresherData();
+    }
+
+    async function startFresherOutreach() {
+      await saveFresherConfig();
+      const res = await fetch('/api/fresher/start', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN},
+        body:JSON.stringify({
+          provider: document.getElementById('providerSelect').value,
+          model: document.getElementById('modelInput').value.trim()
+        })
+      });
+      if (!res.ok) return alert(await res.text());
+      loadFresherData();
+    }
+
+    async function stopFresherOutreach() {
+      await fetch('/api/fresher/stop', { method:'POST', headers:{'X-Agent-Token': TOKEN} });
+      loadFresherData();
+    }
+
+    function renderFresherData(data) {
+      const s = data.stats || {};
+      document.getElementById('fKpiFound').textContent = s.companies_found ?? 0;
+      document.getElementById('fKpiContacted').textContent = s.companies_contacted ?? 0;
+      document.getElementById('fKpiInvites').textContent = s.invites_sent ?? 0;
+      document.getElementById('fKpiNotes').textContent = s.notes_sent ?? 0;
+      const runBadge = document.getElementById('fresherRunBadge');
+      if (runBadge) runBadge.textContent = data.running ? 'Running' : 'Idle';
+
+      const cb = document.getElementById('fresherCompaniesBody');
+      if (cb) {
+        cb.innerHTML = '';
+        for (const c of (data.companies || [])) {
+          const tr = document.createElement('tr');
+          const rnd = [c.funding_round, c.amount, c.funded_date].filter(Boolean).join(' · ');
+          const src = c.source_url ? `<a href="${c.source_url}" target="_blank" style="color:var(--accent)">News</a>` : '-';
+          const li = c.linkedin_url ? `<br/><a href="${c.linkedin_url}" target="_blank" style="color:var(--muted);font-size:11px;">LinkedIn</a>` : '';
+          tr.innerHTML = `<td><input type="checkbox" style="width:auto;margin:0;" ${c.approved ? 'checked' : ''} onchange="toggleStartupApprove(${c.id}, this.checked)" /></td>`
+            + `<td><strong>${c.company_name}</strong><br/><small style="color:var(--muted)">${(c.sector || '').slice(0, 60)}</small></td>`
+            + `<td>${rnd || '-'}</td><td>${c.location || '-'}</td><td><span class="badge">${c.fit_score || 0}%</span></td>`
+            + `<td><strong>${c.outreach_sent_count || 0}</strong></td><td><span class="badge">${c.status}</span></td><td>${src}${li}</td>`;
+          cb.appendChild(tr);
+        }
+      }
+
+      const lb = document.getElementById('fresherLogsBody');
+      if (lb) {
+        lb.innerHTML = '';
+        for (const r of (data.outreach_logs || [])) {
+          const tr = document.createElement('tr');
+          const ts = (r.created_at || '').slice(0, 16).replace('T', ' ');
+          const prof = r.profile_url ? `<a href="${r.profile_url}" target="_blank" style="color:var(--accent)">Profile</a>` : '-';
+          tr.innerHTML = `<td>${ts}</td><td><strong>${r.company_name}</strong></td><td>${r.person_name}</td><td>${r.role_tier}</td>`
+            + `<td><span class="badge">${r.sent_with_note ? 'With Note' : 'No Note'}</span></td>`
+            + `<td style="max-width:240px;">${(r.note_used || '-').slice(0, 140)}</td><td>${prof}</td>`;
+          lb.appendChild(tr);
+        }
+      }
+    }
+
+    async function loadFresherData() {
+      const res = await fetch('/api/fresher/tracker', { headers:{'X-Agent-Token': TOKEN} });
+      if (!res.ok) return;
+      renderFresherData(await res.json());
     }
 
     let cachedApps = [];
@@ -869,7 +1284,9 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       }
       fsSourceId = elId;
       document.getElementById('fsTitle').textContent = title || 'Live Browser Window';
-      document.getElementById('fsUrl').textContent = (elId === 'hunterScreenPreview' && hunterUrlEl) ? hunterUrlEl.textContent : '';
+      document.getElementById('fsUrl').textContent = (elId === 'hunterScreenPreview' && hunterUrlEl)
+        ? hunterUrlEl.textContent
+        : ((elId === 'fresherScreenPreview' && fresherUrlEl) ? fresherUrlEl.textContent : '');
       document.getElementById('fsPreviewImg').src = srcEl.src;
       const overlay = document.getElementById('fsOverlay');
       overlay.classList.add('open');
@@ -899,7 +1316,8 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     loadJobProfile();
     loadJobTracker();
     const urlTab = new URLSearchParams(location.search).get('tab');
-    if (urlTab === 'jobs' || window.innerWidth <= 900) switchTab('jobs');
+    if (urlTab === 'fresher') switchTab('fresher');
+    else if (urlTab === 'jobs' || window.innerWidth <= 900) switchTab('jobs');
     else switchJobSection(activeJobSec);
   </script>
   <div id="fsOverlay" class="fs-overlay" onclick="if(event.target===this) closeFullscreenPreview()">
@@ -1463,6 +1881,14 @@ class UserWorkspace:
             user_id=user_id,
             profile_dir=self.profile_dir,
         )
+        self.fresher_runner = FresherOutreachRunner(
+            base_config=parent.base_config,
+            tracker=parent.job_tracker,
+            on_event=self.broadcast,
+            ask_user_callback=self.ask_user,
+            user_id=user_id,
+            profile_dir=self.profile_dir,
+        )
         self.remote_login = RemoteBrowserLoginSession(self.profile_dir)
 
     def ask_user(self, question: str) -> str:
@@ -1474,7 +1900,7 @@ class UserWorkspace:
             if self.active_safety and self.active_safety.stop_event.is_set():
                 self.pending_question = None
                 return "[User stopped the run]"
-            if self.job_hunter._stop_event.is_set():
+            if self.job_hunter._stop_event.is_set() or self.fresher_runner._stop_event.is_set():
                 self.pending_question = None
                 return "[User stopped the run]"
         self.pending_question = None
@@ -1954,6 +2380,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="Another desktop task is currently running.")
         if ws.job_hunter.is_running:
             raise HTTPException(status_code=409, detail="Job Hunter is already running.")
+        if ws.fresher_runner.running:
+            raise HTTPException(status_code=409, detail="Fresher Startup Outreach is already running.")
         if ws.remote_login.active:
             ws.remote_login.stop()
         profile = state.job_tracker.get_user_profile(user_id=uid)
@@ -1979,6 +2407,11 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(
                 status_code=409,
                 detail="Job Hunter is currently running in this browser profile. Stop Job Hunter first.",
+            )
+        if ws.fresher_runner.running:
+            raise HTTPException(
+                status_code=409,
+                detail="Fresher Startup Outreach is currently running in this browser profile. Stop it first.",
             )
         ws.remote_login.start(req.platform)
         return {"ok": True, "platform": req.platform}
@@ -2035,6 +2468,116 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         uid, _ = _resolve_user_context(request, state)
         state.for_user(uid).remote_login.stop()
         return {"ok": True}
+
+    @app.get("/api/fresher/config")
+    async def api_fresher_get_config(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        return state.job_tracker.get_fresher_config(uid).model_dump()
+
+    @app.post("/api/fresher/config")
+    async def api_fresher_save_config(fcfg: FresherOutreachConfig, request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        state.job_tracker.save_fresher_config(uid, fcfg)
+        return {"ok": True, "config": fcfg.model_dump()}
+
+    @app.post("/api/fresher/discover")
+    async def api_fresher_discover(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        body: dict[str, Any] = {}
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        companies = await asyncio.to_thread(
+            ws.fresher_runner.discover_only,
+            body.get("provider"),
+            body.get("model"),
+        )
+        return {
+            "ok": True,
+            "stats": state.job_tracker.get_fresher_summary_stats(user_id=uid),
+            "companies": companies,
+            "outreach_logs": state.job_tracker.list_fresher_outreach_logs(limit=200, user_id=uid),
+            "running": ws.fresher_runner.running,
+        }
+
+    @app.get("/api/fresher/tracker")
+    async def api_fresher_tracker(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        return {
+            "stats": state.job_tracker.get_fresher_summary_stats(user_id=uid),
+            "companies": state.job_tracker.list_funded_companies(limit=150, user_id=uid),
+            "outreach_logs": state.job_tracker.list_fresher_outreach_logs(limit=200, user_id=uid),
+            "running": ws.fresher_runner.running,
+        }
+
+    @app.post("/api/fresher/companies/{company_id}/approve")
+    async def api_fresher_approve_company(company_id: int, request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        body = await request.json()
+        ok = state.job_tracker.set_funded_company_approved(
+            company_id=company_id,
+            approved=bool(body.get("approved", True)),
+            user_id=uid,
+        )
+        return {"ok": ok}
+
+    @app.post("/api/fresher/companies/manual")
+    async def api_fresher_add_manual(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        body = await request.json()
+        cname = str(body.get("company_name") or "").strip()
+        if not cname:
+            raise HTTPException(status_code=400, detail="company_name is required")
+        cid = state.job_tracker.upsert_funded_company(
+            company_name=cname,
+            user_id=uid,
+            linkedin_url=str(body.get("linkedin_url") or "").strip(),
+            funding_round=str(body.get("funding_round") or "Manual Add").strip(),
+            fit_score=100,
+            approved=True,
+            status="discovered",
+        )
+        return {"ok": True, "id": cid}
+
+    @app.post("/api/fresher/start")
+    async def api_fresher_start(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        if ws.active_thread and ws.active_thread.is_alive():
+            raise HTTPException(status_code=409, detail="Another desktop task is currently running.")
+        if ws.job_hunter.is_running:
+            raise HTTPException(status_code=409, detail="Job Hunter is currently running.")
+        if ws.fresher_runner.running:
+            raise HTTPException(status_code=409, detail="Fresher Startup Outreach is already running.")
+        if ws.remote_login.active:
+            ws.remote_login.stop()
+        body: dict[str, Any] = {}
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        run_id = ws.fresher_runner.start(provider=body.get("provider"), model=body.get("model"))
+        return {"ok": True, "run_id": run_id}
+
+    @app.post("/api/fresher/stop")
+    async def api_fresher_stop(request: Request) -> dict[str, Any]:
+        uid, _ = _resolve_user_context(request, state)
+        ws = state.for_user(uid)
+        ws.fresher_runner.stop()
+        ws.answer_event.set()
+        return {"ok": True}
+
+    @app.get("/api/fresher/export.csv")
+    async def api_fresher_csv(request: Request) -> PlainTextResponse:
+        uid, _ = _resolve_user_context(request, state)
+        return PlainTextResponse(
+            content=state.job_tracker.export_fresher_csv(user_id=uid),
+            media_type="text/csv",
+            headers={"Content-Disposition": "attachment; filename=fresher_funded_outreach.csv"},
+        )
 
     @app.post("/api/answer")
     async def api_answer(req: AnswerRequest, request: Request) -> dict[str, Any]:

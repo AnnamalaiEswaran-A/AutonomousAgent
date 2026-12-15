@@ -13,7 +13,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -86,6 +86,30 @@ class JobProfile(BaseModel):
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+
+
+class FresherOutreachConfig(BaseModel):
+    """Per-user settings for discovering recently funded/founded startups and requesting internships."""
+
+    locations: str = "India, Remote"
+    funding_window_days: int = 30
+    funding_stages: list[str] = Field(
+        default_factory=lambda: ["Pre-Seed", "Seed", "Series A", "Newly Founded"]
+    )
+    target_roles: list[str] = Field(
+        default_factory=lambda: ["Founder / CEO / CTO", "Managers / Lead", "HR / Recruiter", "Same Role / Normal Employee"]
+    )
+    extra_keywords: str = ""
+    outreach_mode: Literal["auto", "review"] = "auto"
+    send_without_note_on_quota: bool = True
+    ai_personalize_note: bool = True
+    max_companies_per_run: int = 5
+    requests_per_company: int = 4
+    min_fit_score: int = 40
+    note_template: str = (
+        "Hi {name}, congrats on {company}'s {funding_info}! I'm a fresher skilled in {skills} "
+        "and would love to contribute as an Engineering Intern. Open to a quick chat?"
+    )
 
 
 class JobTrackerDB:
@@ -163,6 +187,47 @@ class JobTrackerDB:
                     job_title TEXT DEFAULT '',
                     hr_email TEXT NOT NULL,
                     job_url TEXT DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS fresher_configs (
+                    user_id TEXT PRIMARY KEY,
+                    config_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS funded_companies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL DEFAULT 'default',
+                    created_at TEXT NOT NULL,
+                    company_name TEXT NOT NULL,
+                    linkedin_url TEXT DEFAULT '',
+                    domain TEXT DEFAULT '',
+                    funding_round TEXT DEFAULT '',
+                    amount TEXT DEFAULT '',
+                    funded_date TEXT DEFAULT '',
+                    location TEXT DEFAULT '',
+                    sector TEXT DEFAULT '',
+                    founders TEXT DEFAULT '',
+                    source_url TEXT DEFAULT '',
+                    fit_score INTEGER DEFAULT 0,
+                    fit_reason TEXT DEFAULT '',
+                    hr_email TEXT DEFAULT '',
+                    approved INTEGER DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'discovered',
+                    UNIQUE(user_id, company_name)
+                );
+
+                CREATE TABLE IF NOT EXISTS fresher_outreach_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL DEFAULT 'default',
+                    created_at TEXT NOT NULL,
+                    company_name TEXT NOT NULL,
+                    person_name TEXT NOT NULL,
+                    role_tier TEXT NOT NULL,
+                    profile_url TEXT DEFAULT '',
+                    note_used TEXT DEFAULT '',
+                    sent_with_note INTEGER DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'sent'
                 );
                 """
             )
@@ -509,6 +574,345 @@ class JobTrackerDB:
                     json.dumps(item["referral_breakdown"]),
                     item["job_url"],
                     item["notes"],
+                ]
+            )
+        return buf.getvalue()
+
+    def save_fresher_config(self, user_id: str, cfg: FresherOutreachConfig) -> None:
+        uid = (user_id or "default").strip() or "default"
+        now = _utc_now()
+        payload = cfg.model_dump_json(indent=2)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO fresher_configs (user_id, config_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET config_json=excluded.config_json, updated_at=excluded.updated_at
+                """,
+                (uid, payload, now),
+            )
+
+    def get_fresher_config(self, user_id: str) -> FresherOutreachConfig:
+        uid = (user_id or "default").strip() or "default"
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT config_json FROM fresher_configs WHERE user_id = ? LIMIT 1",
+                (uid,),
+            ).fetchone()
+        if row and row["config_json"]:
+            try:
+                return FresherOutreachConfig.model_validate_json(row["config_json"])
+            except Exception:
+                pass
+        return FresherOutreachConfig()
+
+    def upsert_funded_company(
+        self,
+        *,
+        company_name: str,
+        user_id: str = "default",
+        linkedin_url: str = "",
+        domain: str = "",
+        funding_round: str = "",
+        amount: str = "",
+        funded_date: str = "",
+        location: str = "",
+        sector: str = "",
+        founders: str = "",
+        source_url: str = "",
+        fit_score: int = 0,
+        fit_reason: str = "",
+        hr_email: str = "",
+        approved: bool = True,
+        status: str = "discovered",
+    ) -> int:
+        uid = (user_id or "default").strip() or "default"
+        name_clean = company_name.strip()
+        if not name_clean:
+            return 0
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id, status, approved, linkedin_url, hr_email FROM funded_companies WHERE user_id = ? AND LOWER(company_name) = ? LIMIT 1",
+                (uid, name_clean.lower()),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE funded_companies
+                    SET linkedin_url = COALESCE(NULLIF(?, ''), linkedin_url),
+                        domain = COALESCE(NULLIF(?, ''), domain),
+                        funding_round = COALESCE(NULLIF(?, ''), funding_round),
+                        amount = COALESCE(NULLIF(?, ''), amount),
+                        funded_date = COALESCE(NULLIF(?, ''), funded_date),
+                        location = COALESCE(NULLIF(?, ''), location),
+                        sector = COALESCE(NULLIF(?, ''), sector),
+                        founders = COALESCE(NULLIF(?, ''), founders),
+                        source_url = COALESCE(NULLIF(?, ''), source_url),
+                        fit_score = CASE WHEN ? > fit_score THEN ? ELSE fit_score END,
+                        fit_reason = COALESCE(NULLIF(?, ''), fit_reason),
+                        hr_email = COALESCE(NULLIF(?, ''), hr_email)
+                    WHERE id = ?
+                    """,
+                    (
+                        linkedin_url,
+                        domain,
+                        funding_round,
+                        amount,
+                        funded_date,
+                        location,
+                        sector,
+                        founders,
+                        source_url,
+                        int(fit_score),
+                        int(fit_score),
+                        fit_reason,
+                        hr_email,
+                        int(existing["id"]),
+                    ),
+                )
+                return int(existing["id"])
+            cur = conn.execute(
+                """
+                INSERT INTO funded_companies (
+                    user_id, created_at, company_name, linkedin_url, domain, funding_round,
+                    amount, funded_date, location, sector, founders, source_url,
+                    fit_score, fit_reason, hr_email, approved, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uid,
+                    now,
+                    name_clean,
+                    linkedin_url,
+                    domain,
+                    funding_round,
+                    amount,
+                    funded_date,
+                    location,
+                    sector,
+                    founders,
+                    source_url,
+                    int(fit_score),
+                    fit_reason,
+                    hr_email,
+                    1 if approved else 0,
+                    status,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_funded_companies(
+        self,
+        limit: int = 200,
+        status: Optional[str] = None,
+        user_id: str = "default",
+    ) -> list[dict[str, Any]]:
+        uid = (user_id or "default").strip() or "default"
+        with self._lock, self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM funded_companies WHERE user_id = ? AND status = ? ORDER BY fit_score DESC, id DESC LIMIT ?",
+                    (uid, status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM funded_companies WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                    (uid, limit),
+                ).fetchall()
+            out_rows = conn.execute(
+                """
+                SELECT LOWER(company_name) AS ckey, COUNT(*) AS cnt
+                FROM fresher_outreach_logs
+                WHERE user_id = ? AND status = 'sent'
+                GROUP BY LOWER(company_name)
+                """,
+                (uid,),
+            ).fetchall()
+        counts = {r["ckey"]: int(r["cnt"]) for r in out_rows}
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["approved"] = bool(d.get("approved", 1))
+            d["outreach_sent_count"] = counts.get(d["company_name"].strip().lower(), 0)
+            result.append(d)
+        return result
+
+    def set_funded_company_approved(self, company_id: int, approved: bool, user_id: str = "default") -> bool:
+        uid = (user_id or "default").strip() or "default"
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE funded_companies SET approved = ? WHERE id = ? AND user_id = ?",
+                (1 if approved else 0, int(company_id), uid),
+            )
+            return cur.rowcount > 0
+
+    def update_funded_company_status(
+        self,
+        company_name: str,
+        status: str,
+        linkedin_url: str = "",
+        hr_email: str = "",
+        user_id: str = "default",
+    ) -> None:
+        uid = (user_id or "default").strip() or "default"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE funded_companies
+                SET status = ?,
+                    linkedin_url = COALESCE(NULLIF(?, ''), linkedin_url),
+                    hr_email = COALESCE(NULLIF(?, ''), hr_email)
+                WHERE user_id = ? AND LOWER(company_name) = ?
+                """,
+                (status, linkedin_url, hr_email, uid, company_name.strip().lower()),
+            )
+
+    def has_contacted_outreach(
+        self,
+        company_name: str,
+        profile_url: str = "",
+        person_name: str = "",
+        user_id: str = "default",
+    ) -> bool:
+        uid = (user_id or "default").strip() or "default"
+        with self._lock, self._connect() as conn:
+            if profile_url.strip():
+                row = conn.execute(
+                    "SELECT 1 FROM fresher_outreach_logs WHERE user_id = ? AND LOWER(profile_url) = ? AND status = 'sent' LIMIT 1",
+                    (uid, profile_url.strip().lower()),
+                ).fetchone()
+                if row:
+                    return True
+            if person_name.strip() and company_name.strip():
+                row = conn.execute(
+                    "SELECT 1 FROM fresher_outreach_logs WHERE user_id = ? AND LOWER(company_name) = ? AND LOWER(person_name) = ? AND status = 'sent' LIMIT 1",
+                    (uid, company_name.strip().lower(), person_name.strip().lower()),
+                ).fetchone()
+                if row:
+                    return True
+        return False
+
+    def record_fresher_outreach(
+        self,
+        *,
+        company_name: str,
+        person_name: str,
+        role_tier: str,
+        profile_url: str = "",
+        note_used: str = "",
+        sent_with_note: bool = True,
+        status: str = "sent",
+        user_id: str = "default",
+    ) -> int:
+        uid = (user_id or "default").strip() or "default"
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO fresher_outreach_logs (
+                    user_id, created_at, company_name, person_name, role_tier,
+                    profile_url, note_used, sent_with_note, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uid,
+                    _utc_now(),
+                    company_name.strip(),
+                    person_name.strip() or "Colleague",
+                    role_tier.strip(),
+                    profile_url.strip(),
+                    note_used.strip(),
+                    1 if sent_with_note else 0,
+                    status.strip(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_fresher_outreach_logs(
+        self,
+        company_name: Optional[str] = None,
+        limit: int = 300,
+        user_id: str = "default",
+    ) -> list[dict[str, Any]]:
+        uid = (user_id or "default").strip() or "default"
+        with self._lock, self._connect() as conn:
+            if company_name:
+                rows = conn.execute(
+                    "SELECT * FROM fresher_outreach_logs WHERE user_id = ? AND LOWER(company_name) = ? ORDER BY id DESC LIMIT ?",
+                    (uid, company_name.strip().lower(), limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM fresher_outreach_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                    (uid, limit),
+                ).fetchall()
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["sent_with_note"] = bool(d.get("sent_with_note", 1))
+            result.append(d)
+        return result
+
+    def get_fresher_summary_stats(self, user_id: str = "default") -> dict[str, Any]:
+        uid = (user_id or "default").strip() or "default"
+        with self._lock, self._connect() as conn:
+            companies_found = conn.execute(
+                "SELECT COUNT(*) FROM funded_companies WHERE user_id = ?",
+                (uid,),
+            ).fetchone()[0]
+            companies_contacted = conn.execute(
+                "SELECT COUNT(DISTINCT LOWER(company_name)) FROM fresher_outreach_logs WHERE user_id = ? AND status = 'sent'",
+                (uid,),
+            ).fetchone()[0]
+            invites_sent = conn.execute(
+                "SELECT COUNT(*) FROM fresher_outreach_logs WHERE user_id = ? AND status = 'sent'",
+                (uid,),
+            ).fetchone()[0]
+            notes_sent = conn.execute(
+                "SELECT COUNT(*) FROM fresher_outreach_logs WHERE user_id = ? AND status = 'sent' AND sent_with_note = 1",
+                (uid,),
+            ).fetchone()[0]
+        return {
+            "companies_found": int(companies_found),
+            "companies_contacted": int(companies_contacted),
+            "invites_sent": int(invites_sent),
+            "notes_sent": int(notes_sent),
+        }
+
+    def export_fresher_csv(self, user_id: str = "default") -> str:
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "Timestamp",
+                "Company",
+                "Funding Round",
+                "Amount",
+                "Funded Date",
+                "Location",
+                "Fit Score",
+                "Status",
+                "Outreach Sent",
+                "Domain",
+                "Source URL",
+                "LinkedIn URL",
+            ]
+        )
+        for item in self.list_funded_companies(limit=5000, user_id=user_id):
+            writer.writerow(
+                [
+                    item["created_at"],
+                    item["company_name"],
+                    item["funding_round"],
+                    item["amount"],
+                    item["funded_date"],
+                    item["location"],
+                    item["fit_score"],
+                    item["status"],
+                    item.get("outreach_sent_count", 0),
+                    item["domain"],
+                    item["source_url"],
+                    item["linkedin_url"],
                 ]
             )
         return buf.getvalue()
