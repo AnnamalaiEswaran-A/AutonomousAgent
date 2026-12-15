@@ -1108,3 +1108,121 @@ def test_min_match_score_enforced_in_heuristic_fallback_and_sales_blocked():
     )
     assert res_high["ok"] is True
     assert res_high["score"] >= 75
+
+
+def test_resolve_field_answers_auto_fill_fallback_for_skipped_sponsorship_radio(tmp_path):
+    import json
+    import threading
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _PuntingLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            # Even when LLM puts sponsorship in questions_for_user instead of answers
+            return LLMResponse(
+                text=json.dumps({
+                    "answers": {},
+                    "questions_for_user": [{"field_id": "fs_0", "question": "Require sponsorship?"}],
+                })
+            )
+
+    db = JobTrackerDB(tmp_path / "autofill.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Autofill fallback")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(auto_fill_all=True, locations="India"),
+        tracker=db,
+        llm=_PuntingLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "ShouldNotAsk",
+        profile_dir=tmp_path / "pw_af",
+    )
+    fields = [
+        {
+            "id": "fs_0",
+            "kind": "radio",
+            "label": "Will you now or in the future require sponsorship for employment visa status?",
+            "options": ["Yes", "No"],
+            "value": "",
+        }
+    ]
+    resolved = hunter._resolve_field_answers(fields)
+    assert resolved.get("fs_0") == "No"
+
+
+def test_linkedin_sdui_hidden_radio_extraction_and_selection(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter, _EXTRACT_MODAL_FIELDS_JS
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    assert "getRadioOptionText" in _EXTRACT_MODAL_FIELDS_JS
+    assert "rawVal.toLowerCase() !== 'on'" in _EXTRACT_MODAL_FIELDS_JS
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="{}")
+
+    db = JobTrackerDB(tmp_path / "sdui.db")
+    rec = RunRecorder.create(tmp_path / "runs", "SDUI radio")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(),
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "No",
+        profile_dir=tmp_path / "pw_sdui",
+    )
+
+    state = {"checked": False, "id_renamed": False}
+    stale_radio_loc = MagicMock()
+    stale_radio_loc.count.side_effect = lambda: 0 if state["id_renamed"] else 1
+    stale_radio_loc.is_checked.side_effect = lambda: state["checked"]
+
+    fs_radio_loc = MagicMock()
+    fs_radio_loc.count.return_value = 1
+    fs_radio_loc.is_checked.side_effect = lambda: state["checked"]
+
+    lbl_loc = MagicMock()
+    lbl_loc.count.return_value = 1
+    def _on_lbl_click(**_kwargs):
+        # Clicking label[for="_r_1g_"] selects the radio and React re-generates input id to _r_1l_
+        state["checked"] = True
+        state["id_renamed"] = True
+    lbl_loc.click.side_effect = _on_lbl_click
+
+    modal = MagicMock()
+    def modal_locator(sel):
+        m = MagicMock()
+        if 'input[type="radio"][id="_r_1g_"]' in sel:
+            m.first = stale_radio_loc
+        elif 'label[for="_r_1g_"]' in sel:
+            m.first = lbl_loc
+        elif sel == "fieldset":
+            fs_item = MagicMock()
+            inp_group = MagicMock()
+            inp_group.nth.return_value = fs_radio_loc
+            fs_item.locator.return_value = inp_group
+            m.nth.return_value = fs_item
+        return m
+    modal.locator.side_effect = modal_locator
+
+    field = {
+        "id": "fs_0",
+        "kind": "radio",
+        "label": "Will you now or in the future require sponsorship for employment visa status?",
+        "options": ["Yes", "No"],
+        "optionItems": [
+            {"text": "Yes", "elId": "_r_1e_", "name": "radio-group-_r_1c_", "value": "on"},
+            {"text": "No", "elId": "_r_1g_", "name": "radio-group-_r_1c_", "value": "on"},
+        ],
+        "fsIdx": 0,
+    }
+    assert hunter._select_radio_option(MagicMock(), modal, field, "No") is True
+    assert state["checked"] is True
+    stale_radio_loc.check.assert_not_called()
