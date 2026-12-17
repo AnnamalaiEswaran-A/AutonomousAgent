@@ -1420,3 +1420,61 @@ def test_job_hunter_referrals_use_more_connect_and_sdui_note_fallback(tmp_path):
     assert state["more_clicked"] is True
     refs = db.list_referrals("Acme")
     assert {r["person_name"] for r in refs} == {"Nisha HR", "Arun Lead"}
+
+
+def test_detect_verification_challenge_and_wait_resume(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter, detect_verification_challenge
+    from desktop_agent.logging_utils import RunRecorder
+
+    # 1) URL checkpoint detection
+    p_chk = MagicMock(url="https://www.linkedin.com/checkpoint/challenge/AgHx")
+    assert "checkpoint" in (detect_verification_challenge(p_chk) or "").lower()
+
+    # 2) Clean page vs Naukri reCAPTCHA page
+    p_clean = MagicMock(url="https://www.naukri.com/dotnet-jobs")
+    p_clean.evaluate.return_value = {"detected": False, "label": ""}
+    assert detect_verification_challenge(p_clean) is None
+
+    state = {"blocked": True}
+    asked: list[str] = []
+
+    def _ask(q: str) -> str:
+        asked.append(q)
+        state["blocked"] = False
+        return "done"
+
+    p_recap = MagicMock(url="https://www.naukri.com/dotnet-jobs")
+    p_recap.screenshot.return_value = b"img"
+    p_recap.title.return_value = "Naukri Verification"
+    p_recap.evaluate.side_effect = lambda *_a: (
+        {"detected": True, "label": "reCAPTCHA human verification"}
+        if state["blocked"]
+        else {"detected": False, "label": ""}
+    )
+
+    class _DummyLLM:
+        def generate(self, *_a, **_kw):
+            raise AssertionError("LLM should not solve CAPTCHA")
+
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(),
+        tracker=JobTrackerDB(tmp_path / "recap.db"),
+        llm=_DummyLLM(),  # type: ignore[arg-type]
+        recorder=RunRecorder.create(tmp_path / "runs", "Recap test"),
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=_ask,
+        profile_dir=tmp_path / "pw_recap",
+    )
+
+    assert hunter._wait_if_verification_challenge(p_recap, "Naukri Job Search") is True
+    assert len(asked) == 1
+    assert "Open Interactive Browser Window" in asked[0]
+
+    # Second CAPTCHA in the same run must still pause (never cached in qa_cache)
+    state["blocked"] = True
+    assert hunter._wait_if_verification_challenge(p_recap, "Naukri Job (Acme)") is True
+    assert len(asked) == 2
+

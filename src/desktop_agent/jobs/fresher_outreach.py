@@ -593,6 +593,8 @@ class FresherOutreachEngine:
                 page.goto(people_url, wait_until="domcontentloaded", timeout=15000)
                 self._helper._human_pause(page, 1400, 2100)
                 self._helper._emit_live_frame(page)
+                if not self._helper._wait_if_verification_challenge(page, f"LinkedIn Startup Outreach ({cname})", reload_url=people_url):
+                    return sent_count
             except Exception:
                 continue
             sent_now, hard_stop = self._invite_from_page(
@@ -623,6 +625,8 @@ class FresherOutreachEngine:
                 page.goto(f"{people_comp}/people/", wait_until="domcontentloaded", timeout=15000)
                 self._helper._human_pause(page, 1400, 2100)
                 self._helper._emit_live_frame(page)
+                if not self._helper._wait_if_verification_challenge(page, f"LinkedIn Startup Outreach ({cname})", reload_url=people_url):
+                    return sent_count
                 sent_now, _hard_stop = self._invite_from_page(
                     page, company, "Company Employee", limit - sent_count, attempted_keys, deadline
                 )
@@ -687,24 +691,38 @@ class FresherOutreachEngine:
         headless = True if headless_env in {"1", "true", "yes"} else None
         with linux_xvfb_display(start_openbox=False) as xvfb_info:
             xvfb_env = xvfb_info["env"] if isinstance(xvfb_info, dict) else None
-            with sync_playwright() as p:
-                ctx = launch_persistent_browser(p, self.profile_dir, headless=headless, env=xvfb_env)
-                page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                try:
-                    if not self._helper._ensure_linkedin_login(page):
-                        self._log("LinkedIn sign-in required in Remote Browser before Fresher Outreach can send invites.")
-                        return {"companies_processed": 0, "invites_sent": 0}
-                    for comp in queue:
-                        if self.stop_event.is_set():
-                            break
-                        sent = self.outreach_company(page, comp)
-                        total_sent += sent
-                        companies_done += 1
-                finally:
+            vnc_port = xvfb_info.get("vnc_port") if isinstance(xvfb_info, dict) else None
+            viewport_none = bool(vnc_port)
+            if vnc_port:
+                self.on_event({"type": "live_vnc", "vnc_port": vnc_port})
+            try:
+                with sync_playwright() as p:
+                    ctx = launch_persistent_browser(
+                        p,
+                        self.profile_dir,
+                        headless=headless,
+                        env=xvfb_env,
+                        viewport_none=viewport_none,
+                    )
+                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
                     try:
-                        ctx.close()
-                    except Exception:
-                        pass
+                        if not self._helper._ensure_linkedin_login(page):
+                            self._log("LinkedIn sign-in required in Remote Browser before Fresher Outreach can send invites.")
+                            return {"companies_processed": 0, "invites_sent": 0}
+                        for comp in queue:
+                            if self.stop_event.is_set():
+                                break
+                            sent = self.outreach_company(page, comp)
+                            total_sent += sent
+                            companies_done += 1
+                    finally:
+                        try:
+                            ctx.close()
+                        except Exception:
+                            pass
+            finally:
+                if vnc_port:
+                    self.on_event({"type": "live_vnc", "vnc_port": None})
 
         self._log(f"Fresher Outreach finished: contacted {companies_done} startup(s), sent {total_sent} request(s).")
         return {"companies_processed": companies_done, "invites_sent": total_sent}

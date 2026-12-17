@@ -4,12 +4,8 @@ from __future__ import annotations
 
 import os
 import queue
-import shutil
-import socket
-import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -22,23 +18,6 @@ LOGIN_URLS = {
     "linkedin": "https://www.linkedin.com/login",
     "naukri": "https://www.naukri.com/nlogin/login",
 }
-
-
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def _wait_tcp(port: int, timeout: float = 6.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.3):
-                return True
-        except OSError:
-            time.sleep(0.15)
-    return False
 
 
 class RemoteBrowserLoginSession:
@@ -143,36 +122,17 @@ class RemoteBrowserLoginSession:
             pass
 
     def _worker(self, initial_focus: str) -> None:
-        vnc_proc: Optional[subprocess.Popen[Any]] = None
         launch_env: Optional[dict[str, str]] = None
         headless: Optional[bool] = None
         viewport_none = False
 
         try:
-            with linux_xvfb_display(start_openbox=True) as xv:
-                if xv is not None and shutil.which("x11vnc"):
+            with linux_xvfb_display(start_openbox=True, expose_vnc=True) as xv:
+                if xv is not None:
                     launch_env = xv["env"]
-                    port = _find_free_port()
-                    vnc_proc = subprocess.Popen(
-                        [
-                            "x11vnc",
-                            "-display",
-                            xv["display"],
-                            "-listen",
-                            "127.0.0.1",
-                            "-rfbport",
-                            str(port),
-                            "-nopw",
-                            "-forever",
-                            "-shared",
-                            "-noxdamage",
-                        ],
-                        env=launch_env,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    if _wait_tcp(port, timeout=6.0):
-                        self.vnc_port = port
+                    vnc_port = xv.get("vnc_port")
+                    if vnc_port:
+                        self.vnc_port = int(vnc_port)
                         self.mode = "vnc"
                     else:
                         self.mode = "screenshot"
@@ -261,12 +221,3 @@ class RemoteBrowserLoginSession:
             self.vnc_port = None
             self.mode = "idle"
             self._stop_event.set()
-            if vnc_proc is not None:
-                try:
-                    vnc_proc.terminate()
-                    vnc_proc.wait(timeout=2.0)
-                except Exception:
-                    try:
-                        vnc_proc.kill()
-                    except Exception:
-                        pass

@@ -249,3 +249,28 @@ def test_job_hunter_live_frame_and_browser_lock_guards(tmp_path, monkeypatch):
     frame_err = client.get("/api/jobs/browser/frame")
     assert frame_err.status_code == 204
     assert frame_err.headers.get("X-Browser-Error") == "Playwright missing X server"
+
+    # Active automation VNC port surfaces cleanly for CAPTCHA/verification completion
+    ws.remote_login.last_error = ""
+    ws.remote_login.vnc_port = None
+    ws.broadcast({"type": "live_vnc", "vnc_port": 5999})
+    live_st = client.get("/api/jobs/browser/status")
+    assert live_st.status_code == 200
+    assert live_st.json()["vnc_ready"] is True
+    assert live_st.json()["mode"] == "vnc"
+    assert live_st.json()["automation_live"] is True
+    ws.broadcast({"type": "run_finished", "status": "success"})
+    assert ws.active_vnc_port is None
+    after_st = client.get("/api/jobs/browser/status")
+    assert after_st.json()["automation_live"] is False
+
+    # UI renders interactive browser verification prompts on desktop, mobile, and /browser
+    desk_html = client.get("/").text
+    assert "askBrowserBar" in desk_html
+    assert "Open Interactive Browser Window" in desk_html
+    assert "submitDoneVerification" in desk_html
+    mob_html = client.get(f"/mobile?token={app.state.dashboard.pairing_token}").text
+    assert "mobBrowserActions" in mob_html
+    assert "submitDoneVerification" in mob_html
+    assert "Done Verification & Resume" in br_resp.text
+

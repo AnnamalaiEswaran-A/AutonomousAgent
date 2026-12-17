@@ -181,6 +181,14 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     <div id="askBox" class="ask-box">
       <h4>Agent Needs Your Input</h4>
       <div id="askQuestion" style="margin-bottom:8px; font-size:14px;"></div>
+      <div id="askBrowserBar" style="display:none;margin-bottom:10px;">
+        <div class="row" style="flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+          <a id="askOpenBrowserBtn" href="/browser" target="LinkedInNaukriBrowser" style="display:inline-flex;align-items:center;padding:8px 14px;border-radius:8px;background:#0284c7;color:#fff;font-size:13px;font-weight:600;text-decoration:none;">Open Interactive Browser Window ↗</a>
+          <button type="button" class="secondary" onclick="toggleAskVncFrame()">Show / Hide Live Window Inline</button>
+          <button type="button" onclick="submitDoneVerification()" style="background:#16a34a;">Done Verification — Resume ✓</button>
+        </div>
+        <iframe id="askVncFrame" src="about:blank" style="display:none;width:100%;height:560px;border:1px solid #4c1d95;border-radius:10px;background:#000;"></iframe>
+      </div>
       <div class="row">
         <input id="askAnswerInput" placeholder="Type your answer and press Enter..." style="margin:0; flex:1;" onkeydown="if(event.key==='Enter') submitAnswer()" />
         <button onclick="submitAnswer()">Send Answer</button>
@@ -666,21 +674,69 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       logEl.prepend(div);
     }
 
+    function isInteractiveBrowserPrompt(q) {
+      return /(recaptcha|captcha|verification|verify|human|2fa|checkpoint|chrome|browser|sign in|log in)/i.test(String(q || ''));
+    }
+
+    function showAskPrompt(q) {
+      document.getElementById('askQuestion').textContent = q || '';
+      document.getElementById('askAnswerInput').value = '';
+      const bar = document.getElementById('askBrowserBar');
+      const linkBtn = document.getElementById('askOpenBrowserBtn');
+      const vncFrame = document.getElementById('askVncFrame');
+      if (bar) {
+        const showBar = isInteractiveBrowserPrompt(q);
+        bar.style.display = showBar ? 'block' : 'none';
+        if (linkBtn) {
+          linkBtn.href = '/browser?token=' + encodeURIComponent(TOKEN);
+        }
+        if (!showBar && vncFrame) {
+          vncFrame.style.display = 'none';
+          vncFrame.src = 'about:blank';
+        }
+      }
+      document.getElementById('askBox').style.display = 'block';
+    }
+
+    function hideAskPrompt() {
+      document.getElementById('askBox').style.display = 'none';
+      const vncFrame = document.getElementById('askVncFrame');
+      if (vncFrame) {
+        vncFrame.style.display = 'none';
+        vncFrame.src = 'about:blank';
+      }
+    }
+
+    function toggleAskVncFrame() {
+      const vncFrame = document.getElementById('askVncFrame');
+      if (!vncFrame) return;
+      if (vncFrame.style.display === 'none' || !vncFrame.src || vncFrame.src === 'about:blank') {
+        vncFrame.style.display = 'block';
+        vncFrame.src = '/browser?embed=1&token=' + encodeURIComponent(TOKEN) + '&t=' + Date.now();
+      } else {
+        vncFrame.style.display = 'none';
+        vncFrame.src = 'about:blank';
+      }
+    }
+
+    async function submitDoneVerification() {
+      document.getElementById('askAnswerInput').value = 'done';
+      await submitAnswer();
+    }
+
     function applyEvent(msg) {
       const showRaw = document.getElementById('rawToggle')?.checked;
       if (msg.type === 'run_started') {
         badgeEl.textContent = `Running (${msg.model})`;
         logEl.innerHTML = '';
         imgEl.style.display = 'none';
-        document.getElementById('askBox').style.display = 'none';
+        hideAskPrompt();
       } else if (msg.type === 'ask_user') {
         badgeEl.textContent = 'Waiting for input';
-        document.getElementById('askQuestion').textContent = msg.question || '';
-        document.getElementById('askAnswerInput').value = '';
-        document.getElementById('askBox').style.display = 'block';
+        showAskPrompt(msg.question || '');
         document.getElementById('askAnswerInput').focus();
       } else if (msg.type === 'user_answered') {
-        document.getElementById('askBox').style.display = 'none';
+        hideAskPrompt();
       } else if (msg.type === 'hunter_cycle_started') {
         if (hunterUrlEl) hunterUrlEl.textContent = 'Launching browser...';
       } else if (msg.type === 'live_frame') {
@@ -729,10 +785,10 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         }
       } else if (msg.type === 'stopped') {
         badgeEl.textContent = 'Stopped';
-        document.getElementById('askBox').style.display = 'none';
+        hideAskPrompt();
       } else if (msg.type === 'run_finished') {
         badgeEl.textContent = msg.status || 'Done';
-        document.getElementById('askBox').style.display = 'none';
+        hideAskPrompt();
         loadRuns();
       }
 
@@ -781,8 +837,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           logEl.innerHTML = '';
           for (const e of (msg.events || [])) applyEvent(e);
           if (msg.pending_question) {
-            document.getElementById('askQuestion').textContent = msg.pending_question;
-            document.getElementById('askBox').style.display = 'block';
+            showAskPrompt(msg.pending_question);
           }
           if (msg.latest_screenshot) {
             const syncSrc = `${msg.latest_screenshot}?token=${encodeURIComponent(TOKEN)}&t=${Date.now()}`;
@@ -818,7 +873,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       const answer = inp.value;
       const res = await fetch('/api/answer', { method:'POST', headers:{'Content-Type':'application/json', 'X-Agent-Token': TOKEN}, body:JSON.stringify({ answer }) });
       if (!res.ok) alert(await res.text());
-      document.getElementById('askBox').style.display = 'none';
+      hideAskPrompt();
     }
 
     async function startTask() {
@@ -1496,6 +1551,10 @@ _MOBILE_HTML = """<!DOCTYPE html>
     <section id="askCard" class="ask-card">
       <h3>Agent Needs Your Answer</h3>
       <div id="askQuestion" style="font-size:15px; line-height:1.4; margin-bottom:10px;"></div>
+      <div id="mobBrowserActions" style="display:none;margin-bottom:10px;">
+        <a id="mobOpenBrowserBtn" href="/browser" target="_blank" style="display:block;text-align:center;padding:12px;border-radius:8px;background:#0284c7;color:#fff;font-size:15px;font-weight:600;text-decoration:none;margin-bottom:8px;">Open Interactive Browser Window ↗</a>
+        <button type="button" onclick="submitDoneVerification()" style="background:#16a34a;">Done Verification — Resume ✓</button>
+      </div>
       <input id="askAnswerInput" placeholder="Type your reply..." onkeydown="if(event.key==='Enter') submitAnswer()" />
       <button onclick="submitAnswer()">Send Answer to Agent</button>
     </section>
@@ -1539,10 +1598,22 @@ _MOBILE_HTML = """<!DOCTYPE html>
     function showQuestion(q) {
       document.getElementById('askQuestion').textContent = q || '';
       document.getElementById('askAnswerInput').value = '';
+      const mobAct = document.getElementById('mobBrowserActions');
+      const mobLink = document.getElementById('mobOpenBrowserBtn');
+      if (mobAct) {
+        const showBar = /(recaptcha|captcha|verification|verify|human|2fa|checkpoint|chrome|browser|sign in|log in)/i.test(String(q || ''));
+        mobAct.style.display = showBar ? 'block' : 'none';
+        if (mobLink) mobLink.href = `/browser?token=${encodeURIComponent(TOKEN)}`;
+      }
       document.getElementById('askCard').style.display = 'block';
       badgeEl.textContent = 'Needs Answer';
       navigator.vibrate?.([150, 80, 150]);
       window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    async function submitDoneVerification() {
+      document.getElementById('askAnswerInput').value = 'done';
+      await submitAnswer();
     }
 
     function applyEvent(msg) {
@@ -1674,14 +1745,14 @@ _BROWSER_HTML = """<!DOCTYPE html>
 <body>
   <div class="topbar">
     <div class="row">
-      <strong style="color:var(--accent);font-size:14px;">LinkedIn &amp; Naukri Browser</strong>
+      <strong id="browserTitle" style="color:var(--accent);font-size:14px;">LinkedIn &amp; Naukri Browser</strong>
       <span id="statusBadge" class="badge">Launching Chrome...</span>
     </div>
     <div class="row">
       <button id="tabLinkedin" class="secondary tab-active" onclick="switchBrowserTab('linkedin')">LinkedIn Login</button>
       <button id="tabNaukri" class="secondary" onclick="switchBrowserTab('naukri')">Naukri Login</button>
       <button class="secondary" onclick="focusMobileKb()">Keyboard</button>
-      <button class="danger" onclick="saveAndClose()">Save Session &amp; Close</button>
+      <button id="closeBrowserBtn" class="danger" onclick="saveAndClose()">Save Session &amp; Close</button>
     </div>
   </div>
   <div class="stage">
@@ -1696,19 +1767,25 @@ _BROWSER_HTML = """<!DOCTYPE html>
 
   <script type="module">
     const statusEl = document.getElementById('statusBadge');
+    const titleEl = document.getElementById('browserTitle');
+    const closeBtnEl = document.getElementById('closeBrowserBtn');
     const vncEl = document.getElementById('vncScreen');
     const fbWrap = document.getElementById('fallbackWrap');
     const fbNotice = document.getElementById('fallbackNotice');
     const fbImg = document.getElementById('fallbackImg');
     const mobInput = document.getElementById('mobKbInput');
+    const _qp = new URLSearchParams(location.search);
+    const BROWSER_TOKEN = _qp.get('token') || '';
+    const withTok = (url) => !BROWSER_TOKEN ? url : (url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(BROWSER_TOKEN));
     let rfb = null;
     let mode = 'starting';
     let fbTimer = null;
+    let isAutomationLive = false;
 
     window.switchBrowserTab = async (platform) => {
       document.getElementById('tabLinkedin').classList.toggle('tab-active', platform === 'linkedin');
       document.getElementById('tabNaukri').classList.toggle('tab-active', platform === 'naukri');
-      await fetch('/api/jobs/browser/tab', {
+      await fetch(withTok('/api/jobs/browser/tab'), {
         method:'POST',
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify({ platform })
@@ -1722,9 +1799,21 @@ _BROWSER_HTML = """<!DOCTYPE html>
     };
 
     window.saveAndClose = async () => {
-      await fetch('/api/jobs/browser/stop', { method:'POST' });
+      if (isAutomationLive) {
+        await fetch(withTok('/api/answer'), {
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({ answer: 'done' })
+        });
+        try { window.close(); } catch {}
+        if (window.self === window.top) {
+          location.href = withTok('/?tab=jobs');
+        }
+        return;
+      }
+      await fetch(withTok('/api/jobs/browser/stop'), { method:'POST' });
       try { window.close(); } catch {}
-      location.href = '/?tab=jobs';
+      location.href = withTok('/?tab=jobs');
     };
 
     window.clickFallback = async (ev) => {
@@ -1733,7 +1822,7 @@ _BROWSER_HTML = """<!DOCTYPE html>
       const x = Math.round(((ev.clientX - r.left) / r.width) * 1366);
       const y = Math.round(((ev.clientY - r.top) / r.height) * 820);
       fbImg.focus();
-      await fetch('/api/jobs/browser/click', {
+      await fetch(withTok('/api/jobs/browser/click'), {
         method:'POST',
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify({ x, y })
@@ -1742,7 +1831,7 @@ _BROWSER_HTML = """<!DOCTYPE html>
     };
 
     async function refreshFallback() {
-      const res = await fetch('/api/jobs/browser/frame?t=' + Date.now());
+      const res = await fetch(withTok('/api/jobs/browser/frame?t=' + Date.now()));
       if (res.status === 200) {
         const blob = await res.blob();
         if (fbImg.dataset.objUrl) URL.revokeObjectURL(fbImg.dataset.objUrl);
@@ -1755,12 +1844,14 @@ _BROWSER_HTML = """<!DOCTYPE html>
     async function startVnc() {
       const { default: RFB } = await import('/novnc/core/rfb.js');
       const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      rfb = new RFB(vncEl, `${wsProto}//${location.host}/ws/browser`);
+      rfb = new RFB(vncEl, withTok(`${wsProto}//${location.host}/ws/browser`));
       rfb.scaleViewport = true;
       rfb.resizeSession = false;
       rfb.focusOnClick = true;
       rfb.addEventListener('connect', () => {
-        statusEl.textContent = 'Live Browser Ready — Click & Sign In';
+        statusEl.textContent = isAutomationLive
+          ? 'Live Automation Browser — Complete Verification & Click Done'
+          : 'Live Browser Ready — Click & Sign In';
       });
       rfb.addEventListener('disconnect', () => {
         statusEl.textContent = 'Browser Closed';
@@ -1773,12 +1864,12 @@ _BROWSER_HTML = """<!DOCTYPE html>
       if (ev.metaKey || ev.ctrlKey) return;
       if (ev.key.length === 1) {
         ev.preventDefault();
-        await fetch('/api/jobs/browser/type', {
+        await fetch(withTok('/api/jobs/browser/type'), {
           method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ text: ev.key })
         });
       } else if (['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp'].includes(ev.key)) {
         ev.preventDefault();
-        await fetch('/api/jobs/browser/key', {
+        await fetch(withTok('/api/jobs/browser/key'), {
           method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ key: ev.key })
         });
       }
@@ -1795,7 +1886,7 @@ _BROWSER_HTML = """<!DOCTYPE html>
           rfb.sendKey(ch.charCodeAt(0), null, false);
         }
       } else {
-        await fetch('/api/jobs/browser/type', {
+        await fetch(withTok('/api/jobs/browser/type'), {
           method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ text: v })
         });
         setTimeout(refreshFallback, 300);
@@ -1804,9 +1895,16 @@ _BROWSER_HTML = """<!DOCTYPE html>
 
     async function boot() {
       for (let i = 0; i < 40; i++) {
-        const res = await fetch('/api/jobs/browser/status');
+        const res = await fetch(withTok('/api/jobs/browser/status'));
         if (res.ok) {
           const st = await res.json();
+          if (st.automation_live) {
+            isAutomationLive = true;
+            if (titleEl) titleEl.textContent = 'Live Automation Browser';
+            if (closeBtnEl) closeBtnEl.textContent = 'Done Verification & Resume ✓';
+            document.getElementById('tabLinkedin').style.display = 'none';
+            document.getElementById('tabNaukri').style.display = 'none';
+          }
           if (st.last_error) {
             statusEl.textContent = 'Error: ' + st.last_error.slice(0, 80);
             fbWrap.style.display = 'flex';
@@ -1984,6 +2082,7 @@ class UserWorkspace:
         self.status_label: str = "Idle"
         self.latest_screenshot: Optional[str] = None
         self.latest_browser_url: Optional[str] = None
+        self.active_vnc_port: Optional[int] = None
         self.profile_dir = (
             Path("data/browser_profile")
             if user_id == "default"
@@ -2029,6 +2128,10 @@ class UserWorkspace:
             event["human"] = format_event_human(event)
 
         etype = event.get("type")
+        if etype == "live_vnc":
+            vp = event.get("vnc_port")
+            self.active_vnc_port = int(vp) if vp else None
+            return
         if etype == "live_frame":
             if event.get("screenshot") and event.get("run_id"):
                 self.latest_screenshot = f"/api/runs/{event['run_id']}/{event['screenshot']}"
@@ -2039,6 +2142,7 @@ class UserWorkspace:
             self.status_label = f"Running ({event.get('model', '')})"
             self.latest_screenshot = None
             self.latest_browser_url = None
+            self.active_vnc_port = None
         elif etype == "hunter_cycle_started":
             if event.get("run_id"):
                 self.active_run_id = str(event["run_id"])
@@ -2062,8 +2166,10 @@ class UserWorkspace:
                 self.status_label = "Waiting for input"
             elif etype == "stopped":
                 self.status_label = "Stopped"
+                self.active_vnc_port = None
             elif etype == "run_finished":
                 self.status_label = str(event.get("status") or "Done")
+                self.active_vnc_port = None
 
         loop = self.parent.loop
         if loop is None:
@@ -2535,7 +2641,17 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     @app.get("/api/jobs/browser/status")
     async def api_remote_browser_status(request: Request) -> dict[str, Any]:
         uid, _ = _resolve_user_context(request, state)
-        return state.for_user(uid).remote_login.status_dict()
+        ws = state.for_user(uid)
+        st = ws.remote_login.status_dict()
+        if not st.get("vnc_ready") and ws.active_vnc_port:
+            st["active"] = True
+            st["mode"] = "vnc"
+            st["vnc_ready"] = True
+            st["automation_live"] = True
+            st["current_url"] = ws.latest_browser_url or st.get("current_url", "")
+        else:
+            st["automation_live"] = False
+        return st
 
     @app.post("/api/jobs/browser/tab")
     async def api_remote_browser_tab(req: BrowserTabRequest, request: Request) -> dict[str, Any]:
@@ -2723,7 +2839,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
         port: Optional[int] = None
         for _ in range(40):
-            port = room.remote_login.vnc_port
+            port = room.remote_login.vnc_port or room.active_vnc_port
             if port:
                 break
             await asyncio.sleep(0.25)

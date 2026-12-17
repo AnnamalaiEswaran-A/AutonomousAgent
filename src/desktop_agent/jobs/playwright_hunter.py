@@ -616,6 +616,23 @@ Return STRICT JSON ONLY:
     return {"ok": False, "score": 0, "reason": fb_reason, "matched_skills": []}
 
 
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_tcp(port: int, timeout: float = 6.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                return True
+        except OSError:
+            time.sleep(0.15)
+    return False
+
+
 def _find_free_x_display(start: int = 100, end: int = 199) -> int:
     for d in range(start, end + 1):
         if not Path(f"/tmp/.X{d}-lock").exists() and not Path(f"/tmp/.X11-unix/X{d}").exists():
@@ -624,8 +641,11 @@ def _find_free_x_display(start: int = 100, end: int = 199) -> int:
 
 
 @contextmanager
-def linux_xvfb_display(start_openbox: bool = False) -> Iterator[Optional[dict[str, Any]]]:
-    """Spin up an isolated Xvfb virtual display on Linux so Chromium runs headed without bot 403s."""
+def linux_xvfb_display(
+    start_openbox: bool = False,
+    expose_vnc: bool = True,
+) -> Iterator[Optional[dict[str, Any]]]:
+    """Spin up an isolated Xvfb virtual display on Linux (and optional x11vnc) for headed Chromium."""
     if sys.platform == "win32" or not shutil.which("Xvfb"):
         yield None
         return
@@ -647,7 +667,7 @@ def linux_xvfb_display(start_openbox: bool = False) -> Iterator[Optional[dict[st
             time.sleep(0.1)
 
         env = {**os.environ, "DISPLAY": display_str}
-        if start_openbox and shutil.which("openbox"):
+        if (start_openbox or expose_vnc) and shutil.which("openbox"):
             ob_proc = subprocess.Popen(
                 ["openbox"],
                 env=env,
@@ -657,7 +677,32 @@ def linux_xvfb_display(start_openbox: bool = False) -> Iterator[Optional[dict[st
             procs.append(ob_proc)
             time.sleep(0.3)
 
-        yield {"display": display_str, "env": env}
+        vnc_port: Optional[int] = None
+        if expose_vnc and shutil.which("x11vnc"):
+            port = _find_free_port()
+            vnc_proc = subprocess.Popen(
+                [
+                    "x11vnc",
+                    "-display",
+                    display_str,
+                    "-listen",
+                    "127.0.0.1",
+                    "-rfbport",
+                    str(port),
+                    "-nopw",
+                    "-forever",
+                    "-shared",
+                    "-noxdamage",
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            procs.append(vnc_proc)
+            if _wait_tcp(port, timeout=6.0):
+                vnc_port = port
+
+        yield {"display": display_str, "env": env, "vnc_port": vnc_port}
     finally:
         for proc in reversed(procs):
             try:
@@ -751,6 +796,50 @@ def launch_persistent_browser(
     ctx = pw.chromium.launch_persistent_context(**launch_kwargs)
     ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
     return ctx
+
+
+def detect_verification_challenge(page: Any) -> Optional[str]:
+    """Detect visible reCAPTCHA / human-verification / security checkpoints without bypassing them."""
+    url = str(getattr(page, "url", "") or "").lower()
+    if "/checkpoint/challenge" in url or "/checkpoint/lg/" in url:
+        return "LinkedIn security verification checkpoint"
+    if any(tok in url for tok in ("/recaptcha", "/captcha", "challenges.cloudflare.com")):
+        return "reCAPTCHA / anti-bot verification"
+
+    try:
+        res = page.evaluate(
+            r"""() => {
+                const isVis = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 8 && r.height > 8;
+                };
+                for (const fr of document.querySelectorAll('iframe')) {
+                    if (!isVis(fr)) continue;
+                    const s = ((fr.src || '') + ' ' + (fr.title || '')).toLowerCase();
+                    if (s.includes('recaptcha') || s.includes('hcaptcha') || s.includes('turnstile') || s.includes('challenges.cloudflare') || s.includes('captcha')) {
+                        return { detected: true, label: 'reCAPTCHA / CAPTCHA verification' };
+                    }
+                }
+                const txt = (document.body ? document.body.innerText : '').toLowerCase();
+                if (txt.includes("check the box to let us know you're human") || txt.includes("let us know you're human") || txt.includes("i'm not a robot") || txt.includes('i am not a robot')) {
+                    return { detected: true, label: 'reCAPTCHA human verification' };
+                }
+                if (txt.includes('verify you are human') || txt.includes("verify that you're human") || txt.includes('human verification') || txt.includes('performing security verification') || txt.includes('complete the security check')) {
+                    return { detected: true, label: 'Human verification challenge' };
+                }
+                const hasChallengeInput = !!Array.from(document.querySelectorAll('input[name*="captcha" i], input[id*="captcha" i], input[name="pin"], input[id*="verification" i]')).find(isVis);
+                if (hasChallengeInput && (txt.includes('verification') || txt.includes('captcha') || txt.includes('security check'))) {
+                    return { detected: true, label: 'Security verification input' };
+                }
+                return { detected: false, label: '' };
+            }"""
+        )
+        if isinstance(res, dict) and res.get("detected"):
+            return str(res.get("label") or "Human verification challenge")
+    except Exception:
+        pass
+    return None
 
 
 class PlaywrightJobHunter:
@@ -886,15 +975,53 @@ class PlaywrightJobHunter:
         except Exception:
             pass
 
-    def _ask_user(self, question: str) -> str:
+    def _ask_user(self, question: str, use_cache: bool = True) -> str:
         norm_q = question.strip().lower()
-        if norm_q in self.qa_cache:
+        if use_cache and norm_q in self.qa_cache:
             return self.qa_cache[norm_q]
         self._log(f'Asked user: "{question}"', event_type="observation")
         answer = self.ask_user_callback(question)
-        if answer and not answer.startswith("[User stopped"):
+        if use_cache and answer and not answer.startswith("[User stopped"):
             self.qa_cache[norm_q] = answer.strip()
         return answer
+
+    def _wait_if_verification_challenge(
+        self,
+        page: Page,
+        stage_label: str,
+        reload_url: Optional[str] = None,
+        max_attempts: int = 3,
+    ) -> bool:
+        """Pause and expose the live browser window whenever a human verification/reCAPTCHA appears."""
+        for _ in range(max_attempts):
+            reason = detect_verification_challenge(page)
+            if not reason:
+                return True
+            self._snap(page, f"Paused for {reason} ({stage_label})")
+            self._emit_live_frame(page)
+            self._log(
+                f"Blocked by {reason} at {stage_label} — open Live Browser Window to complete it, then click 'Done — Resume'."
+            )
+            answer = self._ask_user(
+                f"{reason} appeared at {stage_label}. Click 'Open Interactive Browser Window', complete the checkbox/verification, then click 'Done — Resume' or reply 'done'.",
+                use_cache=False,
+            )
+            if self.stop_event.is_set() or str(answer or "").startswith("[User stopped"):
+                return False
+            self._human_pause(page, 1200, 1800)
+            self._emit_live_frame(page)
+            if not detect_verification_challenge(page):
+                return True
+            if reload_url:
+                try:
+                    page.goto(reload_url, wait_until="domcontentloaded", timeout=25000)
+                    self._human_pause(page, 1200, 1800)
+                    self._emit_live_frame(page)
+                except Exception:
+                    pass
+                if not detect_verification_challenge(page):
+                    return True
+        return not bool(detect_verification_challenge(page))
 
     def _resolve_field_answers(self, fields: list[dict[str, Any]]) -> dict[str, str]:
         """Use resume + profile (and ask_user if uncertain) to answer unfilled form fields."""
@@ -1604,12 +1731,16 @@ Return STRICT JSON ONLY:
     def _ensure_linkedin_login(self, page: Page) -> bool:
         page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=30000)
         self._human_pause(page, 1800, 2800)
-        if "/login" in page.url or "/checkpoint" in page.url or page.locator("input[name='session_key']").count() > 0:
-            self._log("LinkedIn login required — asking user to sign in.")
+        if "/login" in page.url or "/checkpoint" in page.url or page.locator("input[name='session_key']").count() > 0 or detect_verification_challenge(page):
+            self._log("LinkedIn login / verification required — pausing for user in Live Browser window.")
             self._ask_user(
-                "Please sign in to LinkedIn in the opened Chrome browser window (and finish any 2FA/CAPTCHA), then reply 'done' to continue."
+                "Please sign in to LinkedIn in the Live Browser window (or finish any reCAPTCHA / 2FA checkpoint), then click 'Done — Resume' or reply 'done' to continue.",
+                use_cache=False,
             )
             page.wait_for_timeout(1500)
+        if detect_verification_challenge(page):
+            if not self._wait_if_verification_challenge(page, "LinkedIn Sign-In"):
+                return False
         return "/login" not in page.url
 
     def _dismiss_linkedin_modal(self, page: Page) -> None:
@@ -2179,10 +2310,19 @@ Return STRICT JSON ONLY:
         except Exception:
             pass
         self._human_pause(page, 2200, 3200)
+        li_url_low = str(getattr(page, "url", "") or "").lower()
+        try:
+            li_title_low = str(page.title() or "").lower()
+        except Exception:
+            li_title_low = ""
+        if any(t in li_url_low for t in ("/checkpoint", "recaptcha", "captcha")) or any(
+            t in li_title_low for t in ("security verification", "captcha")
+        ):
+            if not self._wait_if_verification_challenge(page, "LinkedIn Job Search", reload_url=search_url):
+                return applied_so_far
         self._snap(page, "Loaded LinkedIn Jobs search")
 
-        job_items = page.evaluate(
-            r"""() => {
+        extract_cards_js = r"""() => {
                 const items = [];
                 const seenIds = new Set();
                 // 1) New LinkedIn AI search cards: div[role="button"][componentkey^="job-card-component-ref-"]
@@ -2219,7 +2359,11 @@ Return STRICT JSON ONLY:
                 }
                 return items.slice(0, 25);
             }"""
-        )
+        job_items = page.evaluate(extract_cards_js)
+        if not job_items and detect_verification_challenge(page):
+            if not self._wait_if_verification_challenge(page, "LinkedIn Job Search", reload_url=search_url):
+                return applied_so_far
+            job_items = page.evaluate(extract_cards_js)
         self._log(f"Found {len(job_items)} LinkedIn Easy Apply job cards to inspect.")
 
         seen_job_ids: set[str] = set()
@@ -2844,10 +2988,14 @@ Return ONLY JSON:
         login_btn = page.locator("a#login_Layer, a:has-text('Login'), button:has-text('Login')").first
         if login_btn.count() > 0 and login_btn.is_visible():
             self._ask_user(
-                "Please log in to Naukri in the opened Chrome window (if not already logged in), then reply 'done' to continue."
+                "Please log in to Naukri in the Live Browser window (if not already logged in), then click 'Done — Resume' or reply 'done' to continue.",
+                use_cache=False,
             )
             page.goto(url, wait_until="domcontentloaded", timeout=30000)
             self._human_pause(page, 2000, 3000)
+
+        if not self._wait_if_verification_challenge(page, "Naukri Job Search", reload_url=url):
+            return applied_so_far
 
         if exp_int is not None:
             self._apply_naukri_experience_slider(page, exp_int)
@@ -2892,6 +3040,8 @@ Return ONLY JSON:
                 job_page.goto(href, wait_until="domcontentloaded", timeout=25000)
                 self._human_pause(job_page, 1600, 2500)
                 self._emit_live_frame(job_page)
+                if not self._wait_if_verification_challenge(job_page, f"Naukri Job ({company})", reload_url=href):
+                    continue
 
                 if company == "Unknown Company":
                     comp_el = job_page.locator("div[class*='jd-header-comp-name'] a, a[class*='comp-name']").first
@@ -2964,6 +3114,8 @@ Return ONLY JSON:
                 except Exception:
                     self._human_pause(job_page, 1400, 2200)
                 self._emit_live_frame(job_page)
+                if not self._wait_if_verification_challenge(job_page, f"Naukri Apply ({company})"):
+                    continue
 
                 if len(page.context.pages) > pages_before:
                     new_tab = page.context.pages[-1]
@@ -3044,20 +3196,34 @@ Return ONLY JSON:
     def run_cycle(self) -> dict[str, Any]:
         applied = 0
         with linux_xvfb_display() as xv:
-            with sync_playwright() as pw:
-                if xv is not None:
-                    context = launch_persistent_browser(pw, self.profile_dir, headless=False, env=xv["env"])
-                else:
-                    context = launch_persistent_browser(pw, self.profile_dir)
-                try:
-                    page = context.pages[0] if context.pages else context.new_page()
-                    platforms = [p.lower() for p in self.profile.platforms]
-                    if "linkedin" in platforms and not self.stop_event.is_set():
-                        applied = self._hunt_linkedin(page, applied)
-                    if "naukri" in platforms and not self.stop_event.is_set():
-                        applied = self._hunt_naukri(page, applied)
-                finally:
-                    context.close()
+            vnc_port = xv.get("vnc_port") if isinstance(xv, dict) else None
+            viewport_none = bool(vnc_port)
+            if vnc_port:
+                self.on_event({"type": "live_vnc", "vnc_port": vnc_port})
+            try:
+                with sync_playwright() as pw:
+                    if xv is not None:
+                        context = launch_persistent_browser(
+                            pw,
+                            self.profile_dir,
+                            headless=False,
+                            env=xv["env"],
+                            viewport_none=viewport_none,
+                        )
+                    else:
+                        context = launch_persistent_browser(pw, self.profile_dir)
+                    try:
+                        page = context.pages[0] if context.pages else context.new_page()
+                        platforms = [p.lower() for p in self.profile.platforms]
+                        if "linkedin" in platforms and not self.stop_event.is_set():
+                            applied = self._hunt_linkedin(page, applied)
+                        if "naukri" in platforms and not self.stop_event.is_set():
+                            applied = self._hunt_naukri(page, applied)
+                    finally:
+                        context.close()
+            finally:
+                if vnc_port:
+                    self.on_event({"type": "live_vnc", "vnc_port": None})
 
         status = "stopped" if self.stop_event.is_set() else "success"
         summary = f"Applied to {applied} job(s) in this cycle."
