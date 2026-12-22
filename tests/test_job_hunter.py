@@ -1600,4 +1600,46 @@ def test_hunt_linkedin_and_naukri_use_parsed_user_locations(tmp_path):
     assert nk_visited[0] == "https://www.naukri.com/net-developer-jobs-in-chennai-bengaluru?experience=2&jobAge=1"
 
 
+def test_hunt_linkedin_rejects_more_jobs_heading_on_view_page(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _ScoreLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text='{"match_score": 88, "reason": "Good fit", "experience_match": true}')
+
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(keywords="Software Engineer", experience_years="2", min_match_score=50, enable_referrals=False),
+        tracker=JobTrackerDB(tmp_path / "more_jobs.db"),
+        llm=_ScoreLLM(),
+        recorder=RunRecorder.create(tmp_path / "runs", "More jobs heading test"),
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_mj",
+    )
+    hunter._ensure_linkedin_login = lambda _p: True  # type: ignore[method-assign]
+
+    fake_page = MagicMock()
+    fake_page.url = "https://www.linkedin.com/jobs/view/4505157180/"
+    fake_page.title.return_value = "Junior Software Engineer | Gini Talent | LinkedIn"
+    fake_page.screenshot.return_value = b"jpg"
+    fake_page.evaluate.side_effect = [
+        [{"jobId": "4505157180", "componentKey": "job-card-component-ref-4505157180", "title": "Junior Software Engineer", "company": "Gini Talent", "href": "https://www.linkedin.com/jobs/view/4505157180/"}],
+        {"title": "More jobs", "company": "Gini Talent", "compHref": "https://www.linkedin.com/company/gini-talent/", "paneJobId": "4505157180", "pageTitle": "Junior Software Engineer | Gini Talent | LinkedIn", "jdText": "Develop .NET, C#, SQL Server APIs and React applications for Gini Talent enterprise clients."},
+    ]
+    fake_page.locator.return_value.first.count.return_value = 0
+
+    logs = []
+    hunter._log = lambda msg, **_kw: logs.append(msg)  # type: ignore[method-assign]
+    hunter._hunt_linkedin(fake_page, 0)
+
+    assert any("Junior Software Engineer at Gini Talent" in m for m in logs)
+    assert not any("More jobs" in m for m in logs)
+
+
+
 

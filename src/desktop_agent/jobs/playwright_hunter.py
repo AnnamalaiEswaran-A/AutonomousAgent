@@ -2452,7 +2452,7 @@ Return STRICT JSON ONLY:
                                         break
                                     pane_txt = page.evaluate(
                                         r"""(targetId) => {
-                                            const badHeading = (t) => !t || /^\d+\s+notifications?$/i.test(t) || /^(use ai to assess.*|how your skills match.*|about the job|about the company|people you can reach out to|people also viewed|similar jobs.*|meet the hiring team.*|set alert.*|job search faster.*)$/i.test(t);
+                                            const badHeading = (t) => !t || /^\d+\s+notifications?$/i.test(t) || /^(use ai to assess.*|how your skills match.*|about the job|about the company|more jobs.*|recommended jobs.*|jobs you may be interested in.*|people you can reach out to|people also viewed|similar jobs.*|meet the hiring team.*|set alert.*|job search faster.*|application status.*|show more|see more|benefits|qualifications|skills|company insights.*)$/i.test(t);
                                             if (targetId) {
                                                 const rightTarget = Array.from(document.querySelectorAll(`a[href*="/jobs/view/${targetId}"]`)).find(a => a.getBoundingClientRect().left > 420 && a.innerText.trim());
                                                 if (rightTarget) return rightTarget.innerText.trim().split('\n')[0].trim();
@@ -2507,7 +2507,7 @@ Return STRICT JSON ONLY:
                             let compHref = '';
                             let paneJobId = '';
                             const minLeft = isView ? 0 : 420;
-                            const badHeading = (t) => !t || /^\d+\s+notifications?$/i.test(t) || /^(use ai to assess.*|how your skills match.*|about the job|about the company|people you can reach out to|people also viewed|similar jobs.*|meet the hiring team.*|set alert.*|job search faster.*|application status.*)$/i.test(t);
+                            const badHeading = (t) => !t || /^\d+\s+notifications?$/i.test(t) || /^(use ai to assess.*|how your skills match.*|about the job|about the company|more jobs.*|recommended jobs.*|jobs you may be interested in.*|people you can reach out to|people also viewed|similar jobs.*|meet the hiring team.*|set alert.*|job search faster.*|application status.*|show more|see more|benefits|qualifications|skills|company insights.*)$/i.test(t);
                             const badComp = (t) => !t || /^(follow|following|visit website|learn more|show all|show more|apply|easy apply|save|saved|share)$/i.test(t);
 
                             if (isView) {
@@ -2525,17 +2525,23 @@ Return STRICT JSON ONLY:
                                 }
                             }
 
-                            // Prefer primary header link/H1 before generic H2 headings (avoids "Use AI to assess how you fit")
+                            // Prefer primary header link/H1 before generic H2 headings within top job header (top 70..500 avoids "More jobs" at bottom)
                             for (const h of document.querySelectorAll('h1, a[href*="/jobs/view/"], h2')) {
                                 const r = h.getBoundingClientRect();
                                 const t = (h.innerText || '').trim().split('\n')[0].trim();
-                                if (r.left >= minLeft && r.top > 90 && r.width > 20 && r.height > 10 && !badHeading(t)) {
+                                if (r.left >= minLeft && r.top > 70 && r.top < 500 && r.width > 20 && r.height > 10 && !badHeading(t)) {
                                     title = t;
                                     if (!paneJobId && h.tagName === 'A' && h.href) {
                                         const hm = h.href.match(/\/jobs\/view\/(\d+)/);
                                         if (hm) paneJobId = hm[1];
                                     }
                                     break;
+                                }
+                            }
+                            if (!title && isView && (document.title || '').includes('|')) {
+                                const parts = document.title.split('|').map(p => p.trim()).filter(Boolean);
+                                if (parts.length >= 2 && parts[parts.length - 1].toLowerCase() === 'linkedin' && !badHeading(parts[0])) {
+                                    title = parts[0];
                                 }
                             }
                             // Prefer company link near the job header (top 80..520) before falling back lower on the page
@@ -2619,14 +2625,33 @@ Return STRICT JSON ONLY:
                         detail = page.evaluate(extract_detail_js, True)
 
                     det_title = (detail.get("title") or "").strip() if isinstance(detail, dict) else ""
-                    if det_title and not re.match(
-                        r"^(use ai to assess|how your skills match|about the job|about the company|people you can reach out to|people also viewed|similar jobs|meet the hiring team)",
-                        det_title,
+                    page_title_raw = (detail.get("pageTitle") or "") if isinstance(detail, dict) else ""
+                    page_title_first = (
+                        page_title_raw.split("|")[0].strip()
+                        if "|" in page_title_raw and page_title_raw.split("|")[-1].strip().lower() == "linkedin"
+                        else ""
+                    )
+                    bad_heading_re = re.compile(
+                        r"^(use ai to assess|how your skills match|about the job|about the company|more jobs|recommended jobs|jobs you may be interested in|people you can reach out to|people also viewed|similar jobs|meet the hiring team|show more|see more|set alert|job search faster|application status|benefits|qualifications|company insights)",
                         re.IGNORECASE,
-                    ):
-                        # Only refine title if it matches the selected card (or we opened /jobs/view/ directly)
-                        if is_view_page or not job_title or job_title[:15].lower() in det_title.lower() or det_title[:15].lower() in job_title.lower():
+                    )
+                    if det_title and not bad_heading_re.match(det_title):
+                        # Only replace card title if it matches card/pageTitle or card title was empty/generic
+                        matches_card = (
+                            not job_title
+                            or job_title.strip().lower() == "job"
+                            or job_title[:15].lower() in det_title.lower()
+                            or det_title[:15].lower() in job_title.lower()
+                        )
+                        matches_view_doc = (
+                            is_view_page
+                            and bool(page_title_first)
+                            and (det_title[:12].lower() in page_title_first.lower() or page_title_first[:12].lower() in det_title.lower())
+                        )
+                        if matches_card or matches_view_doc:
                             job_title = det_title
+                    elif is_view_page and page_title_first and not bad_heading_re.match(page_title_first) and (not job_title or job_title.strip().lower() == "job"):
+                        job_title = page_title_first
                     norm_title = re.sub(r"\s*\(verified job\)\s*", "", job_title, flags=re.IGNORECASE).strip().lower()
                     det_comp = (detail.get("company") or "").strip() if isinstance(detail, dict) else ""
                     det_comp_norm = re.sub(r"\s*\(verified job\)\s*", "", det_comp, flags=re.IGNORECASE).strip().lower()
