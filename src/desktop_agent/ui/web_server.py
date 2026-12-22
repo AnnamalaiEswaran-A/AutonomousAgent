@@ -173,7 +173,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
   <div class="tabs">
     <button id="tabBtnAgent" class="tab-btn active" onclick="switchTab('agent')" title="Run general autonomous OS/desktop tasks with live screen preview and QR mobile companion for Q&A.">Desktop Agent<span class="tab-info-icon" aria-hidden="true">?</span></button>
     <button id="tabBtnJobs" class="tab-btn" onclick="switchTab('jobs')" title="Automatically score JDs against your resume, apply to LinkedIn Easy Apply & Naukri jobs all day, extract HR emails, and send referral requests.">Job Hunter (LinkedIn & Naukri)<span class="tab-info-icon" aria-hidden="true">?</span></button>
-    <button id="tabBtnFresher" class="tab-btn" onclick="switchTab('fresher')" title="Discover recently funded or newly founded startups matching your industry & job preference, and send personalized LinkedIn internship/referral invites to Founders, Managers & Employees.">Startup Outreach<span class="tab-info-icon" aria-hidden="true">?</span></button>
+    <button id="tabBtnFresher" class="tab-btn" onclick="switchTab('fresher')" title="Discover recently funded or newly founded startups matching your industry & role preference, and send personalized LinkedIn connection/referral invites to Founders, Managers & Employees.">Startup Outreach<span class="tab-info-icon" aria-hidden="true">?</span></button>
   </div>
 
   <div class="tab-explain">
@@ -507,13 +507,13 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           <span>1. Recently Funded &amp; Founded Discovery</span>
           <span class="badge">Free Feeds + AI</span>
         </h3>
-        <p class="card-sub">Find startups that just raised funding or launched recently — before formal intern roles hit job boards. Make sure LinkedIn is signed in on the Job Hunter Login tab.</p>
+        <p class="card-sub">Find startups that just raised funding or launched recently — before roles hit job boards. Works for both experienced engineers and freshers. Make sure LinkedIn is signed in on the Job Hunter Login tab.</p>
         <label>Preferred Startup Locations (per user)</label>
         <input id="fLoc" type="text" value="India, Remote" placeholder="e.g. India, Bengaluru, Remote, US" />
         <label>Preferred Industries / Domains</label>
         <input id="fIndustries" type="text" value="Software, AI, SaaS, FinTech, Cloud" placeholder="e.g. Software, AI, SaaS, FinTech, HealthTech" />
-        <label>Job / Internship Role Preference (matches skills &amp; JD preference)</label>
-        <input id="fJobPref" type="text" placeholder="e.g. Software Engineer Intern, Full Stack, .NET, React (defaults to Job Profile skills)" />
+        <label>Target Role Preference (matches skills &amp; JD preference)</label>
+        <input id="fJobPref" type="text" placeholder="e.g. Software Engineer, Full Stack, .NET, React (defaults to Job Profile skills)" />
         <div class="field-grid">
           <div>
             <label>Funding / Launch Window</label>
@@ -546,7 +546,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
 
       <section class="card" data-fsec="setup">
         <h3 class="card-title">
-          <span>2. Internship Pitch &amp; LinkedIn Controls</span>
+          <span>2. Outreach Pitch &amp; LinkedIn Controls</span>
           <span class="badge">Outreach</span>
         </h3>
         <label>People Priority Order (LinkedIn Company Tab)</label>
@@ -572,7 +572,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           <label><input id="fSendNoNote" type="checkbox" checked /> Send without quote if LinkedIn free note quota is reached</label>
           <label><input id="fAiNote" type="checkbox" checked /> AI personalize note with funding details</label>
         </div>
-        <label>Fallback Internship Note Template (&le; 295 chars)</label>
+        <label>Fallback Outreach Note Template (&le; 295 chars)</label>
         <textarea id="fNoteTpl" rows="3"></textarea>
         <div class="step-next-row" style="flex-wrap:wrap;">
           <button class="secondary" onclick="saveFresherConfig()">Save Settings</button>
@@ -597,7 +597,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           </div>
         </div>
         <div class="row" style="flex-wrap:wrap;margin-top:10px;">
-          <button id="fStartBtn" onclick="startFresherOutreach()" style="flex:1;min-width:170px;">Start Internship Outreach</button>
+          <button id="fStartBtn" onclick="startFresherOutreach()" style="flex:1;min-width:170px;">Start Startup Outreach</button>
           <button id="fDiscoverBtn" class="secondary" onclick="discoverFresherStartups()">Discover Startups</button>
           <button class="secondary" onclick="saveFresherConfig()">Save Settings</button>
           <button id="fStopBtn" class="danger" onclick="stopFresherOutreach()">Stop</button>
@@ -627,7 +627,10 @@ _DESKTOP_HTML = """<!DOCTYPE html>
 
       <section class="card" data-fsec="live">
         <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;">
-          <h3 style="margin:0;font-size:15px;">Recently Funded &amp; Founded Startups Queue</h3>
+          <h3 style="margin:0;font-size:15px;">
+            <span>New / Pending Startups Queue</span>
+            <span id="fNewQueueCount" class="badge">0 new</span>
+          </h3>
           <div class="row" style="flex-wrap:wrap;">
             <input id="fManualName" placeholder="Add company manually..." style="width:190px;margin:0;padding:7px 9px;" />
             <input id="fManualUrl" placeholder="LinkedIn /company/... (optional)" style="width:200px;margin:0;padding:7px 9px;" />
@@ -655,7 +658,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
 
       <section class="card" data-fsec="tracker">
         <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;">
-          <h3 style="margin:0;font-size:15px;">Internship Requests Tracker</h3>
+          <h3 style="margin:0;font-size:15px;">Startup Outreach Tracker</h3>
           <div class="row">
             <button class="secondary" onclick="loadFresherData()">Refresh</button>
             <a href="/api/fresher/export.csv" style="color:var(--accent);font-size:13px;text-decoration:none;">Export CSV</a>
@@ -667,6 +670,27 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           <div class="kpi"><small>Invites Sent</small><strong id="fKpiInvites">0</strong></div>
           <div class="kpi"><small>With Note</small><strong id="fKpiNotes">0</strong></div>
         </div>
+        <div style="margin:14px 0 6px 0;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:13px;color:#cbd5e1;">All Processed Startups (Merged After Run)</strong>
+          <span id="fCommonCompaniesCount" class="badge">0</span>
+        </div>
+        <div class="table-scroll" style="margin-bottom:14px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Company</th>
+                <th>Round / Amount</th>
+                <th>Location</th>
+                <th>Fit</th>
+                <th>Sent</th>
+                <th>Status</th>
+                <th>Source</th>
+              </tr>
+            </thead>
+            <tbody id="fresherCommonCompaniesBody"></tbody>
+          </table>
+        </div>
+        <strong style="display:block;font-size:13px;color:#cbd5e1;margin:8px 0 6px 0;">Connection Requests Log</strong>
         <div class="table-scroll">
           <table>
             <thead>
@@ -996,7 +1020,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       },
       fresher: {
         name: 'Startup Outreach',
-        text: 'Discovers recently funded or newly founded startups matching your industry, location & role preference, and sends personalized LinkedIn internship/connection requests to Founders, Managers & Employees.'
+        text: 'Discovers recently funded or newly founded startups matching your industry, location & role preference, and sends personalized LinkedIn connection/referral requests to Founders, Managers & Employees.'
       }
     };
 
@@ -1175,9 +1199,10 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           return alert(err);
         }
         const data = await res.json();
-        const msg = `Discovery complete: ${(data.companies || []).length} matching startup(s) in queue.`;
+        const newCount = (data.companies || []).filter(c => (c.status || 'discovered') === 'discovered').length;
+        const msg = `Discovery complete: ${newCount} new startup(s) in queue (${(data.companies || []).length} total).`;
         if (st) st.textContent = msg;
-        addFresherLog('[Fresher] ' + msg, '#86efac');
+        addFresherLog('[Outreach] ' + msg, '#86efac');
         renderFresherData(data);
       } finally {
         if (btn) btn.disabled = false;
@@ -1220,8 +1245,8 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     async function startFresherOutreach() {
       const st = document.getElementById('fStatusMsg');
       if (activeFresherSec !== 'all') switchFresherSection('live');
-      addFresherLog('[Fresher] Saving settings and starting LinkedIn internship outreach...');
-      if (st) st.textContent = 'Launching Fresher Internship Outreach...';
+      addFresherLog('[Outreach] Saving settings and starting LinkedIn startup outreach...');
+      if (st) st.textContent = 'Launching Startup Outreach...';
       const saved = await saveFresherConfig();
       if (!saved) return;
       const res = await fetch('/api/fresher/start', {
@@ -1247,8 +1272,8 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     async function stopFresherOutreach() {
       const st = document.getElementById('fStatusMsg');
       await fetch('/api/fresher/stop', { method:'POST', headers:{'X-Agent-Token': TOKEN} });
-      if (st) st.textContent = 'Stopping Fresher Outreach...';
-      addFresherLog('[Fresher] Stop requested.', '#fcd34d');
+      if (st) st.textContent = 'Stopping Startup Outreach...';
+      addFresherLog('[Outreach] Stop requested.', '#fcd34d');
       loadFresherData();
     }
 
@@ -1261,19 +1286,49 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       const runBadge = document.getElementById('fresherRunBadge');
       if (runBadge) runBadge.textContent = data.running ? 'Running' : 'Idle';
 
+      const allCompanies = data.companies || [];
+      const newQueue = allCompanies.filter(c => (c.status || 'discovered') === 'discovered');
+      const commonMerged = allCompanies.filter(c => (c.status || 'discovered') !== 'discovered');
+
+      const newBadge = document.getElementById('fNewQueueCount');
+      if (newBadge) newBadge.textContent = `${newQueue.length} new`;
+      const commonBadge = document.getElementById('fCommonCompaniesCount');
+      if (commonBadge) commonBadge.textContent = String(commonMerged.length);
+
+      const _companyMetaCells = (c) => {
+        const rnd = [c.funding_round, c.amount, c.funded_date].filter(Boolean).join(' · ');
+        const src = c.source_url ? `<a href="${c.source_url}" target="_blank" style="color:var(--accent)">News</a>` : '-';
+        const li = c.linkedin_url ? `<br/><a href="${c.linkedin_url}" target="_blank" style="color:var(--muted);font-size:11px;">LinkedIn</a>` : '';
+        return `<td><strong>${c.company_name}</strong><br/><small style="color:var(--muted)">${(c.sector || '').slice(0, 60)}</small></td>`
+          + `<td>${rnd || '-'}</td><td>${c.location || '-'}</td><td><span class="badge">${c.fit_score || 0}%</span></td>`
+          + `<td><strong>${c.outreach_sent_count || 0}</strong></td><td><span class="badge">${c.status}</span></td><td>${src}${li}</td>`;
+      };
+
       const cb = document.getElementById('fresherCompaniesBody');
       if (cb) {
         cb.innerHTML = '';
-        for (const c of (data.companies || [])) {
-          const tr = document.createElement('tr');
-          const rnd = [c.funding_round, c.amount, c.funded_date].filter(Boolean).join(' · ');
-          const src = c.source_url ? `<a href="${c.source_url}" target="_blank" style="color:var(--accent)">News</a>` : '-';
-          const li = c.linkedin_url ? `<br/><a href="${c.linkedin_url}" target="_blank" style="color:var(--muted);font-size:11px;">LinkedIn</a>` : '';
-          tr.innerHTML = `<td><input type="checkbox" data-cid="${c.id}" style="width:auto;margin:0;" ${c.approved ? 'checked' : ''} onchange="toggleStartupApprove(${c.id}, this.checked)" /></td>`
-            + `<td><strong>${c.company_name}</strong><br/><small style="color:var(--muted)">${(c.sector || '').slice(0, 60)}</small></td>`
-            + `<td>${rnd || '-'}</td><td>${c.location || '-'}</td><td><span class="badge">${c.fit_score || 0}%</span></td>`
-            + `<td><strong>${c.outreach_sent_count || 0}</strong></td><td><span class="badge">${c.status}</span></td><td>${src}${li}</td>`;
-          cb.appendChild(tr);
+        if (!newQueue.length) {
+          cb.innerHTML = '<tr><td colspan="8" style="color:var(--muted);text-align:center;">No new startups in queue. Click Discover Startups or add one manually.</td></tr>';
+        } else {
+          for (const c of newQueue) {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `<td><input type="checkbox" data-cid="${c.id}" style="width:auto;margin:0;" ${c.approved ? 'checked' : ''} onchange="toggleStartupApprove(${c.id}, this.checked)" /></td>` + _companyMetaCells(c);
+            cb.appendChild(tr);
+          }
+        }
+      }
+
+      const commonBody = document.getElementById('fresherCommonCompaniesBody');
+      if (commonBody) {
+        commonBody.innerHTML = '';
+        if (!commonMerged.length) {
+          commonBody.innerHTML = '<tr><td colspan="7" style="color:var(--muted);text-align:center;">Processed startups will automatically merge here after outreach runs.</td></tr>';
+        } else {
+          for (const c of commonMerged) {
+            const tr = document.createElement('tr');
+            tr.innerHTML = _companyMetaCells(c);
+            commonBody.appendChild(tr);
+          }
         }
       }
 

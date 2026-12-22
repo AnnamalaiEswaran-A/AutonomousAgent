@@ -25,10 +25,25 @@ _RAISE_HEADLINE_RE = re.compile(
     re.IGNORECASE,
 )
 _ROUND_RE = re.compile(r"\b(pre-?seed|seed|angel|series\s+[a-c]|newly\s+founded|stealth)\b", re.IGNORECASE)
-_TECH_HINT_RE = re.compile(
-    r"\b(ai|saas|software|cloud|fintech|healthtech|edtech|devtools|developer|api|data|cyber|automation|web|app|tech|platform|robot|commerce)\b",
+_VC_OR_FUND_RE = re.compile(
+    r"\b(?:capital|ventures|partners|fund|asset\s+management|equity|rowe\s+price)\b",
     re.IGNORECASE,
 )
+_STARTUP_PREFIX_RE = re.compile(
+    r"^(?:(?:[\w.'&-]+\s+){0,4}?(?:startup|start-up|company|platform|firm|maker|app\s+builder)|"
+    r"(?:[\w.'&-]+\s+){0,3}[\w]+-founded)\s+(?=[A-Z0-9])",
+    re.IGNORECASE,
+)
+
+
+def clean_startup_name(raw_name: str) -> str:
+    """Strip news-headline descriptors (e.g. 'Network visibility startup ') from a brand name."""
+    name = (raw_name or "").strip(" -:\"'")
+    for _ in range(2):
+        stripped = _STARTUP_PREFIX_RE.sub("", name).strip(" -:\"'")
+        if stripped and len(stripped) >= 2:
+            name = stripped
+    return name
 
 
 @dataclass
@@ -187,6 +202,35 @@ def build_discovery_feed_urls(
     return feeds
 
 
+_TECH_HINT_RE = re.compile(
+    r"\b(ai|saas|software|cloud|fintech|healthtech|edtech|devtools|developer|api|data|cyber|automation|web|app|tech|platform|robot|commerce)\b",
+    re.IGNORECASE,
+)
+
+
+def _fetch_recent_yc_batch_urls(max_batches: int = 4) -> list[str]:
+    """Resolve current YC batch JSON endpoints from yc-oss metadata, with recent fallbacks."""
+    try:
+        meta = json.loads(_http_get_text("https://yc-oss.github.io/api/meta.json", timeout=6.0))
+        batches = meta.get("batches")
+        if isinstance(batches, dict):
+            urls = [
+                str(info.get("api") or "").strip()
+                for info in batches.values()
+                if isinstance(info, dict) and int(info.get("count") or 0) >= 5 and info.get("api")
+            ]
+            if urls:
+                return urls[:max_batches]
+    except Exception:
+        pass
+    return [
+        "https://yc-oss.github.io/api/batches/winter-2027.json",
+        "https://yc-oss.github.io/api/batches/fall-2026.json",
+        "https://yc-oss.github.io/api/batches/summer-2026.json",
+        "https://yc-oss.github.io/api/batches/spring-2026.json",
+    ][:max_batches]
+
+
 def fetch_yc_recent_companies(
     locations: str,
     tech_keywords: str,
@@ -194,15 +238,13 @@ def fetch_yc_recent_companies(
     limit: int = 12,
 ) -> list[RawStartupSignal]:
     """Fetch recently launched/funded Y Combinator startups matching user location, industry, and stack."""
-    urls = [
-        "https://yc-oss.github.io/api/companies/w25.json",
-        "https://yc-oss.github.io/api/companies/s24.json",
-        "https://yc-oss.github.io/api/companies/f24.json",
-    ]
+    urls = _fetch_recent_yc_batch_urls(max_batches=4)
     loc_tokens = [t.strip().lower() for t in re.split(r"[,;/|]+", locations or "") if t.strip()]
     want_global = not loc_tokens or any(t in {"global", "worldwide", "remote", "anywhere"} for t in loc_tokens)
     pref_blob = f"{tech_keywords} {preferred_industries}".strip()
-    kw_tokens = [t.strip().lower() for t in re.split(r"[\s,/|]+", pref_blob) if len(t.strip()) > 1]
+    stop_tokens = {"intern", "internship", "fresher", "job", "role", "entry", "level", "with"}
+    raw_tokens = [t.strip().lower() for t in re.split(r"[\s,/|]+", pref_blob) if len(t.strip()) > 1]
+    kw_tokens = [t for t in raw_tokens if t not in stop_tokens] or raw_tokens
 
     collected: list[RawStartupSignal] = []
     now = datetime.now(timezone.utc)
@@ -252,14 +294,17 @@ def fetch_yc_recent_companies(
 
 
 def _heuristic_extract(sig: RawStartupSignal, profile: JobProfile, cfg: FresherOutreachConfig) -> Optional[dict[str, Any]]:
-    name = sig.company_hint.strip()
-    if not name:
+    raw_name = sig.company_hint.strip()
+    if not raw_name:
         m = _RAISE_HEADLINE_RE.search(sig.title)
         if m:
-            name = m.group("company").strip(" -:")
+            raw_name = m.group("company").strip(" -:")
+    name = clean_startup_name(raw_name)
     if not name or len(name) < 2 or len(name) > 55:
         return None
     blob = f"{sig.title} {sig.summary}".lower()
+    if _VC_OR_FUND_RE.search(name) or re.search(r"\b(?:raises|closes)\s+[\$₹€£]?\d+.*\b(?:fund|for\s+(?:late-stage\s+)?startups)\b", blob):
+        return None
     ind_tokens = [t.strip().lower() for t in re.split(r"[,;/|]+", cfg.preferred_industries or "") if len(t.strip()) > 1]
     job_pref_str = f"{cfg.job_preference or ''} {profile.keywords or ''}"
     kw_tokens = [t.strip().lower() for t in re.split(r"[\s,/|]+", job_pref_str) if len(t.strip()) > 1]
@@ -300,79 +345,87 @@ def extract_startups_with_ai(
     signals: list[RawStartupSignal],
     profile: JobProfile,
     cfg: FresherOutreachConfig,
+    on_log: Optional[Callable[[str], None]] = None,
 ) -> list[dict[str, Any]]:
     """Batch-extract structured funded/new startup records and score fresher internship fit."""
     if not signals:
         return []
+    log = on_log or (lambda _m: None)
 
-    batch_payload = [
-        {
-            "idx": i,
-            "source": s.source,
-            "date": s.published_at.strftime("%Y-%m-%d"),
-            "title": s.title[:180],
-            "summary": s.summary[:240],
-            "url": s.url,
-            "location_hint": s.location_hint,
-            "company_hint": s.company_hint,
-            "domain_hint": s.domain_hint,
-        }
-        for i, s in enumerate(signals[:25])
-    ]
+    extracted: list[dict[str, Any]] = []
+    target_signals = signals[:24]
+    chunk_size = 12
+    for start in range(0, len(target_signals), chunk_size):
+        chunk = target_signals[start : start + chunk_size]
+        batch_payload = [
+            {
+                "idx": i,
+                "source": s.source,
+                "date": s.published_at.strftime("%Y-%m-%d"),
+                "title": s.title[:180],
+                "summary": s.summary[:220],
+                "location_hint": s.location_hint,
+                "company_hint": clean_startup_name(s.company_hint) if s.company_hint else "",
+                "domain_hint": s.domain_hint,
+            }
+            for i, s in enumerate(chunk)
+        ]
 
-    prompt = f"""You are helping a fresher/student discover recently funded or newly founded companies for internships that strictly match their preferred industries and job preferences.
+        prompt = f"""You are helping a candidate discover recently funded or newly founded startups matching their preferred industries and target roles.
 CANDIDATE PROFILE:
 - Preferred Startup Locations: {cfg.locations}
 - Preferred Industries / Domains: {cfg.preferred_industries or 'Software, AI, SaaS, Tech'}
-- Job / Internship Preference: {cfg.job_preference or profile.keywords}
+- Target Role Preference: {cfg.job_preference or profile.keywords}
 - Target Funding Stages: {', '.join(cfg.funding_stages)}
 - Skills / Stack: {profile.keywords}
-- Resume Excerpt: {(profile.resume_text or '')[:1600]}
+- Resume Excerpt: {(profile.resume_text or '')[:900]}
 
 NEWS / DIRECTORY ITEMS (JSON):
 {json.dumps(batch_payload, ensure_ascii=False, indent=2)}
 
 TASK:
-Extract genuine companies that recently raised funding OR were recently founded/launched.
-Skip investment funds/VCs unless they are a tech startup themselves, and skip generic listicles.
-Score `fit_score` strictly (0-100):
-- Give 75-100 ONLY if the startup's industry clearly matches Preferred Industries AND has internship/engineering alignment with the user's Job Preference & Skills/Resume.
-- Give 40-74 for adjacent/partially matching tech companies.
-- Give 0-25 if the startup is in an unrelated industry (e.g. FMCG/food, traditional construction, offline retail) that does NOT match Preferred Industries or Job Preference.
-For each valid company return:
+Extract genuine product/tech startups from the items above that recently raised funding OR were recently founded/launched.
+Note: Funding news rarely mentions hiring/roles explicitly — DO NOT skip a tech startup just because the headline only announces funding. Skip investment funds, asset managers, VCs (e.g. T. Rowe Price, VC funds), and generic opinion/listicle articles.
+Score `fit_score` (0-100):
+- Give 75-100 if the startup's industry clearly aligns with Preferred Industries / Tech & engineering roles (e.g. AI, Cloud, SaaS, Software).
+- Give 40-74 for adjacent/partially matching tech startups or slight location mismatch.
+- Give 0-25 if the startup is in an unrelated non-tech industry (e.g. dairy/food, construction, offline retail).
+For each valid startup return:
 - idx (matching input idx)
-- company_name (ONLY the short official brand name — strip descriptors like "Indian AI startup", "Physical AI startup", "fintech platform")
+- company_name (ONLY the short official brand name — strip all descriptors like "Network visibility startup", "AI rollup startup", "Mumbai brothers-founded")
 - funding_round ("Pre-Seed" | "Seed" | "Series A" | "Newly Founded" | other stage)
 - amount (e.g. "$2.5M" or "₹12 Cr" or "")
 - funded_date (YYYY-MM-DD)
 - location (city/country or "Remote")
-- sector (concise 3-8 words)
+- sector (concise 3-8 words describing what the startup builds)
 - founders (comma-separated founder names if mentioned, else "")
 - domain (website URL/domain if known, else "")
-- fit_score (0-100 for fresher tech internship alignment & location match)
+- fit_score (0-100)
 - fit_reason (concise 1-line reason)
 
 Return STRICT JSON ONLY:
 {{"companies": [...]}}"""
 
-    extracted: list[dict[str, Any]] = []
-    try:
-        resp = llm.generate(
-            "Return strictly valid JSON only.",
-            [ChatTurn(role="user", text=prompt)],
-            [],
-        )
-        m = re.search(r"\{.*\}", (resp.text or "").strip(), re.DOTALL)
-        if m:
+        try:
+            resp = llm.generate(
+                "Return strictly valid JSON only.",
+                [ChatTurn(role="user", text=prompt)],
+                [],
+            )
+            raw_text = (resp.text or "").strip()
+            m = re.search(r"\{.*\}", raw_text, re.DOTALL)
+            if not m:
+                log(f"AI startup extractor returned non-JSON output (len={len(raw_text)}) for batch {start // chunk_size + 1}.")
+                continue
             parsed = json.loads(m.group(0))
             for item in parsed.get("companies") or []:
                 if not isinstance(item, dict):
                     continue
-                cname = str(item.get("company_name") or "").strip()
-                if not cname:
+                cname = clean_startup_name(str(item.get("company_name") or ""))
+                if not cname or _VC_OR_FUND_RE.search(cname):
                     continue
                 idx = int(item.get("idx", -1)) if str(item.get("idx", "")).lstrip("-").isdigit() else -1
-                src_sig = signals[idx] if 0 <= idx < len(signals) else None
+                src_sig = chunk[idx] if 0 <= idx < len(chunk) else None
                 extracted.append(
                     {
                         "company_name": cname,
@@ -388,11 +441,12 @@ Return STRICT JSON ONLY:
                         "fit_reason": str(item.get("fit_reason") or "").strip(),
                     }
                 )
-    except Exception:
-        extracted = []
+        except Exception as exc:
+            log(f"AI startup extraction batch {start // chunk_size + 1} failed ({type(exc).__name__}: {exc}) — falling back to heuristic.")
 
     if not extracted:
-        for sig in signals[:25]:
+        log("AI startup extraction returned 0 companies — using heuristic fallback.")
+        for sig in target_signals:
             h = _heuristic_extract(sig, profile, cfg)
             if h:
                 extracted.append(h)
@@ -482,24 +536,26 @@ def discover_funded_companies(
                 seen_comp_hints.add(ch)
             deduped_signals.append(s)
 
-    log(f"Analyzing {len(deduped_signals[:30])} startup signals with AI...")
-    companies = extract_startups_with_ai(llm, deduped_signals[:30], profile, cfg)
+    log(f"Analyzing {len(deduped_signals[:24])} startup signals with AI...")
+    companies = extract_startups_with_ai(llm, deduped_signals[:24], profile, cfg, on_log=log)
+
+    existing_status_by_name = {
+        str(row.get("company_name") or "").strip().lower(): str(row.get("status") or "discovered")
+        for row in tracker.list_funded_companies(limit=500, user_id=user_id)
+    }
 
     cur_comp = (profile.current_company or "").strip().lower()
-    saved_count = 0
+    queued_count = 0
+    already_processed_count = 0
     for c in companies:
-        cname = re.sub(
-            r"^(?:(?:indian|us|uk|global|early-stage|physical|generative|enterprise|b2b|saas|fintech|healthtech|edtech|semiconductor|ai)\s+)*(?:startup|company|platform|firm|maker|app)\s+",
-            "",
-            c["company_name"].strip(),
-            flags=re.IGNORECASE,
-        ).strip(" -:")
-        if not cname:
+        cname = clean_startup_name(c["company_name"])
+        if not cname or _VC_OR_FUND_RE.search(cname):
             continue
         if cur_comp and (cur_comp in cname.lower() or cname.lower() in cur_comp):
             continue
         if int(c.get("fit_score") or 0) < int(cfg.min_fit_score or 0):
             continue
+        existing_status = existing_status_by_name.get(cname.lower())
         tracker.upsert_funded_company(
             company_name=cname,
             user_id=user_id,
@@ -516,7 +572,17 @@ def discover_funded_companies(
             approved=True,
             status="discovered",
         )
-        saved_count += 1
+        if existing_status and existing_status != "discovered":
+            already_processed_count += 1
+        else:
+            existing_status_by_name[cname.lower()] = "discovered"
+            queued_count += 1
 
-    log(f"Saved {saved_count} recently funded / newly founded startup(s) to queue.")
+    if queued_count > 0:
+        extra = f" ({already_processed_count} already processed earlier)" if already_processed_count else ""
+        log(f"Saved {queued_count} new/pending startup(s) to queue{extra}.")
+    elif already_processed_count > 0:
+        log(f"All {already_processed_count} matching startup(s) found were already processed earlier; 0 new startup(s) added to queue.")
+    else:
+        log("No matching startups met the minimum fit score in this discovery batch.")
     return tracker.list_funded_companies(limit=150, user_id=user_id)

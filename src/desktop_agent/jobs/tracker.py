@@ -114,8 +114,8 @@ class FresherOutreachConfig(BaseModel):
     requests_per_company: int = 10
     min_fit_score: int = 40
     note_template: str = (
-        "Hi {name}, congrats on {company}'s {funding_info}! I'm a fresher skilled in {skills} "
-        "and would love to contribute as an Engineering Intern. Open to a quick chat?"
+        "Hi {name}, congrats on {company}'s {funding_info}! I specialize in {skills} "
+        "and would love to connect about engineering opportunities on your team. Open to a quick chat?"
     )
 
 

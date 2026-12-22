@@ -51,20 +51,22 @@ def build_internship_note(
     amt_txt = str(company.get("amount") or "").strip()
     funding_info = f"{amt_txt} {round_txt}".strip() if amt_txt else round_txt
     skills = ", ".join([k.strip() for k in (profile.keywords or "software engineering").split(",") if k.strip()][:4]) or "software engineering"
-    job_pref = (cfg.job_preference or "").strip() or "Engineering / Software Internship"
+    job_pref = (cfg.job_preference or "").strip() or (profile.keywords or "Software Engineering")
+    exp_years = str(profile.experience_years or "").strip()
+    exp_label = f"{exp_years} years experience" if exp_years and exp_years != "0" else "early-career / fresher"
 
     if cfg.ai_personalize_note:
         prompt = f"""Write a warm, concise LinkedIn connection note (STRICTLY <= 275 characters, plain text, no hashtags, no quotes).
 RECIPIENT FIRST NAME: {first_name}
 STARTUP: {cname} ({funding_info}, sector: {company.get('sector') or 'tech'})
-SENDER JOB PREFERENCE: {job_pref} (Fresher/student)
+SENDER TARGET ROLE: {job_pref} ({exp_label})
 SENDER TOP SKILLS: {skills}
 RESUME HIGHLIGHT: {(profile.resume_text or '')[:450]}
 TEMPLATE GUIDANCE: {cfg.note_template}
 
 Return ONLY the final note text under 275 characters."""
         try:
-            resp = llm.generate("You write concise high-converting startup internship notes.", [ChatTurn(role="user", text=prompt)], [])
+            resp = llm.generate("You write concise high-converting startup outreach notes.", [ChatTurn(role="user", text=prompt)], [])
             ai_txt = re.sub(r"\s+", " ", (resp.text or "").strip().strip('"').strip("'"))
             if 30 <= len(ai_txt) <= 295:
                 return ai_txt
@@ -317,7 +319,7 @@ class FresherOutreachEngine:
             )
             mode_lbl = "with note" if used_note else "without note"
             self._log(
-                f"Sent internship request {mode_lbl} to {person_name} ({role_tier}) at {cname}",
+                f"Sent connection request {mode_lbl} to {person_name} ({role_tier}) at {cname}",
                 event_type="fresher_tracked",
             )
         else:
@@ -575,6 +577,7 @@ class FresherOutreachEngine:
             cname,
         )
         if not people_comp:
+            self._last_company_skipped = True
             self._log(f"Could not find LinkedIn Company People tab for {cname} — marking skipped.")
             self.tracker.update_funded_company_status(cname, "skipped", user_id=self.user_id)
             return 0
@@ -687,6 +690,7 @@ class FresherOutreachEngine:
 
         total_sent = 0
         companies_done = 0
+        companies_skipped = 0
         headless_env = os.getenv("JOB_HUNTER_HEADLESS", "").strip().lower()
         headless = True if headless_env in {"1", "true", "yes"} else None
         with linux_xvfb_display(start_openbox=False) as xvfb_info:
@@ -712,9 +716,13 @@ class FresherOutreachEngine:
                         for comp in queue:
                             if self.stop_event.is_set():
                                 break
+                            self._last_company_skipped = False
                             sent = self.outreach_company(page, comp)
                             total_sent += sent
-                            companies_done += 1
+                            if getattr(self, "_last_company_skipped", False):
+                                companies_skipped += 1
+                            else:
+                                companies_done += 1
                     finally:
                         try:
                             ctx.close()
@@ -724,8 +732,12 @@ class FresherOutreachEngine:
                 if vnc_port:
                     self.on_event({"type": "live_vnc", "vnc_port": None})
 
-        self._log(f"Fresher Outreach finished: contacted {companies_done} startup(s), sent {total_sent} request(s).")
-        return {"companies_processed": companies_done, "invites_sent": total_sent}
+        skip_note = f", skipped {companies_skipped}" if companies_skipped else ""
+        self._log(f"Fresher Outreach finished: contacted {companies_done} startup(s){skip_note}, sent {total_sent} request(s).")
+        out: dict[str, Any] = {"companies_processed": companies_done, "invites_sent": total_sent}
+        if companies_skipped:
+            out["companies_skipped"] = companies_skipped
+        return out
 
 
 class FresherOutreachRunner:

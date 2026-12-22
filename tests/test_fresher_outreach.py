@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from desktop_agent.config import AppConfig
 from desktop_agent.jobs.funded_discovery import (
     build_discovery_feed_urls,
+    clean_startup_name,
     discover_funded_companies,
     parse_rss_items,
 )
@@ -330,6 +331,11 @@ def test_web_api_fresher_endpoints(tmp_path, monkeypatch):
     assert 'id="tabBtnAgent"' in home.text and "title=" in home.text
     assert 'id="fIndustries"' in home.text
     assert 'id="fJobPref"' in home.text
+    assert 'id="fresherCompaniesBody"' in home.text
+    assert 'id="fresherCommonCompaniesBody"' in home.text
+    assert "New / Pending Startups Queue" in home.text
+    assert "All Processed Startups (Merged After Run)" in home.text
+    assert "internship" not in home.text.lower()
     # Primary outreach buttons sit directly ON TOP of the fresherLog window
     assert home.text.index('id="fStartBtn"') < home.text.index('id="fresherLog"')
     assert home.text.index('id="fDiscoverBtn"') < home.text.index('id="fresherLog"')
@@ -732,3 +738,101 @@ def test_discovery_auto_selects_all_even_in_review_and_autopilot_ignores_old_unc
 
     out = engine.run_once()
     assert out == {"companies_processed": 1, "invites_sent": 1}
+
+
+def test_clean_startup_name_vc_filter_and_requeue_logging(tmp_path):
+    assert clean_startup_name("Network visibility startup NetBox Labs") == "NetBox Labs"
+    assert clean_startup_name("AI rollup startup Aries Global") == "Aries Global"
+    assert clean_startup_name("Mumbai brothers-founded AgentPhone") == "AgentPhone"
+    assert clean_startup_name("Startup AgentPhone") == "AgentPhone"
+    assert clean_startup_name("ZapCloud AI") == "ZapCloud AI"
+
+    now = datetime.now(timezone.utc)
+    recent_rfc = (now - timedelta(days=1)).strftime("%a, %d %b %Y %H:%M:%S +0000")
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Startup News</title>
+      <item>
+        <title>Network visibility startup NetBox Labs raises $85M Series B for cloud AI</title>
+        <link>https://example.com/netbox</link>
+        <description>AI software startup building cloud network automation.</description>
+        <pubDate>{recent_rfc}</pubDate>
+      </item>
+      <item>
+        <title>T. Rowe Price raises $880M for late-stage startups</title>
+        <link>https://example.com/trowe</link>
+        <description>Asset manager growth fund for startups.</description>
+        <pubDate>{recent_rfc}</pubDate>
+      </item>
+    </channel></rss>"""
+
+    class _FailLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            raise RuntimeError("boom")
+
+    db = JobTrackerDB(tmp_path / "clean.db")
+    db.upsert_funded_company(company_name="NetBox Labs", user_id="u1", fit_score=60, status="contacted")
+
+    logs: list[str] = []
+    cfg = FresherOutreachConfig(locations="Remote", preferred_industries="AI, Cloud", min_fit_score=40)
+    res = discover_funded_companies(
+        llm=_FailLLM(),
+        tracker=db,
+        profile=JobProfile(keywords="Python, Cloud"),
+        cfg=cfg,
+        user_id="u1",
+        on_log=logs.append,
+        fetcher=lambda _u: rss_xml,
+    )
+
+    assert len(res) == 1
+    assert res[0]["company_name"] == "NetBox Labs"
+    assert res[0]["status"] == "contacted"
+    assert any("falling back to heuristic" in m for m in logs)
+    assert any("already processed earlier; 0 new startup(s) added to queue" in m for m in logs)
+
+
+def test_fresher_outreach_reports_skipped_when_people_tab_missing(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    import desktop_agent.jobs.fresher_outreach as fo_mod
+
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="ok")
+
+    db = JobTrackerDB(tmp_path / "skip.db")
+    db.upsert_funded_company(company_name="MissingCo", user_id="u_skip", fit_score=80, approved=True, status="discovered")
+    rec = RunRecorder.create(tmp_path / "runs", "SkipTest")
+    engine = FresherOutreachEngine(
+        profile=JobProfile(keywords="Python"),
+        outreach_cfg=FresherOutreachConfig(outreach_mode="review", min_fit_score=40),
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        user_id="u_skip",
+        profile_dir=tmp_path / "pw_skip",
+    )
+
+    fake_page = MagicMock()
+    fake_page.url = "https://www.linkedin.com/feed/"
+    fake_page.locator.return_value.count.return_value = 0
+    fake_ctx = MagicMock()
+    fake_ctx.pages = [fake_page]
+
+    class _FakePW:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(fo_mod, "linux_xvfb_display", lambda start_openbox=False: nullcontext(None))
+    monkeypatch.setattr(fo_mod, "sync_playwright", lambda: _FakePW())
+    monkeypatch.setattr(fo_mod, "launch_persistent_browser", lambda *a, **kw: fake_ctx)
+    monkeypatch.setattr(engine._helper, "_ensure_linkedin_login", lambda _p: True)
+    monkeypatch.setattr(engine._helper, "_resolve_company_people_base", lambda *_a, **_kw: "")
+
+    out = engine.run_once()
+    assert out == {"companies_processed": 0, "companies_skipped": 1, "invites_sent": 0}
+    assert db.list_funded_companies(user_id="u_skip")[0]["status"] == "skipped"
