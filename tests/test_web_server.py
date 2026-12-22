@@ -366,4 +366,10 @@ def test_admin_panel_access_control_and_overview(tmp_path, monkeypatch):
     assert csv_resp.status_code == 200
     assert "Acme Corp" in csv_resp.text
 
+    dash_html = admin_client.get("/").text
+    assert "showTabTooltip" in dash_html
+    assert "hideTabTooltip" in dash_html
+    assert "Hover any tab for details" not in dash_html
+
+
 

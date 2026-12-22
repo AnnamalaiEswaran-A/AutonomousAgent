@@ -798,6 +798,16 @@ def launch_persistent_browser(
     return ctx
 
 
+def _parse_user_locations(raw: str) -> list[str]:
+    """Split user-configured locations string (e.g. 'Chennai, Bengaluru') into deduplicated list."""
+    parts = [p.strip() for p in re.split(r"[,;\n/|]+", raw or "") if p.strip()]
+    out: list[str] = []
+    for p in parts:
+        if p.lower() not in {x.lower() for x in out}:
+            out.append(p)
+    return out or ["India"]
+
+
 def detect_verification_challenge(page: Any) -> Optional[str]:
     """Detect visible reCAPTCHA / human-verification / security checkpoints without bypassing them."""
     url = str(getattr(page, "url", "") or "").lower()
@@ -2293,34 +2303,10 @@ Return STRICT JSON ONLY:
             return applied_so_far
 
         kw_encoded = quote_plus(self.profile.keywords)
-        loc_encoded = quote_plus(self.profile.locations or "India")
         tpr_seconds = max(3600, int(self.profile.posted_within_hours) * 3600)
-        search_url = (
-            f"https://www.linkedin.com/jobs/search/?keywords={kw_encoded}"
-            f"&location={loc_encoded}&f_AL=true&f_TPR=r{tpr_seconds}&sortBy=DD"
-        )
-        self._log(f"Opening LinkedIn Easy Apply search (posted within {self.profile.posted_within_hours}h)...")
-        page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
-        # Wait for job cards in either new SDUI (componentkey) or classic LinkedIn search
-        try:
-            page.wait_for_selector(
-                "div[role='button'][componentkey^='job-card-component-ref-'], a[href*='/jobs/view/'], div[data-job-id], li[data-occludable-job-id]",
-                timeout=15000,
-            )
-        except Exception:
-            pass
-        self._human_pause(page, 2200, 3200)
-        li_url_low = str(getattr(page, "url", "") or "").lower()
-        try:
-            li_title_low = str(page.title() or "").lower()
-        except Exception:
-            li_title_low = ""
-        if any(t in li_url_low for t in ("/checkpoint", "recaptcha", "captcha")) or any(
-            t in li_title_low for t in ("security verification", "captcha")
-        ):
-            if not self._wait_if_verification_challenge(page, "LinkedIn Job Search", reload_url=search_url):
-                return applied_so_far
-        self._snap(page, "Loaded LinkedIn Jobs search")
+        locs = _parse_user_locations(self.profile.locations)[:4]
+        seen_job_ids: set[str] = set()
+        seen_company_titles: set[tuple[str, str]] = set()
 
         extract_cards_js = r"""() => {
                 const items = [];
@@ -2384,510 +2370,546 @@ Return STRICT JSON ONLY:
                 }
                 return items.slice(0, 25);
             }"""
-        job_items = page.evaluate(extract_cards_js)
-        if not job_items and detect_verification_challenge(page):
-            if not self._wait_if_verification_challenge(page, "LinkedIn Job Search", reload_url=search_url):
-                return applied_so_far
-            job_items = page.evaluate(extract_cards_js)
-        self._log(f"Found {len(job_items)} LinkedIn Easy Apply job cards to inspect.")
 
-        seen_job_ids: set[str] = set()
-        seen_company_titles: set[tuple[str, str]] = set()
-        for item in job_items:
+        for loc_val in locs:
             if applied_so_far >= self.profile.max_jobs_per_cycle or self.stop_event.is_set():
                 break
-            try:
-                job_id = str(item.get("jobId") or "").strip()
-                if job_id and job_id in seen_job_ids:
-                    continue
-                if job_id:
-                    seen_job_ids.add(job_id)
-
-                job_title = item["title"]
-                job_url = item["href"]
-                company = item.get("company") or "Unknown Company"
-                if company.strip().lower() == job_title.strip().lower():
-                    company = "Unknown Company"
-
-                if self._is_current_company(company):
-                    self._log(f"Skipped current company job: {job_title} at {company}")
-                    continue
-
-                if self.tracker.has_applied(company=company, job_title=job_title, job_url=job_url, user_id=self.user_id):
-                    self._log(f"Skipped already applied: {job_title} at {company}")
-                    continue
-
-                switched = False
-                if item.get("componentKey"):
-                    card_loc = page.locator(f"div[role='button'][componentkey='{item['componentKey']}']").first
-                    if card_loc.count() > 0:
-                        try:
-                            card_loc.scroll_into_view_if_needed(timeout=3000)
-                            card_loc.click(timeout=4000)
-                            # Wait until right-pane DOM itself renders this job_id (LinkedIn updates ?currentJobId= before DOM hydrates)
-                            for _w in range(10):
-                                if self.stop_event.is_set():
-                                    break
-                                pane_txt = page.evaluate(
-                                    r"""(targetId) => {
-                                        const badHeading = (t) => !t || /^\d+\s+notifications?$/i.test(t) || /^(use ai to assess.*|how your skills match.*|about the job|about the company|people you can reach out to|people also viewed|similar jobs.*|meet the hiring team.*|set alert.*|job search faster.*)$/i.test(t);
-                                        if (targetId) {
-                                            const rightTarget = Array.from(document.querySelectorAll(`a[href*="/jobs/view/${targetId}"]`)).find(a => a.getBoundingClientRect().left > 420 && a.innerText.trim());
-                                            if (rightTarget) return rightTarget.innerText.trim().split('\n')[0].trim();
-                                            const otherRight = Array.from(document.querySelectorAll('a[href*="/jobs/view/"]')).find(a => {
-                                                const r = a.getBoundingClientRect();
-                                                const m = (a.href || '').match(/\/jobs\/view\/(\d+)/);
-                                                return r.left > 420 && r.top > 90 && r.top < 420 && m && m[1] !== targetId;
-                                            });
-                                            if (otherRight) return '';
-                                            // If no target anchor yet on SDUI split-pane, check if right-pane company/logo is actually rendered
-                                            const hasRightCompany = Array.from(document.querySelectorAll('a[href*="/company/"], img[alt^="Company logo"]')).some(el => {
-                                                const r = el.getBoundingClientRect();
-                                                return r.left > 420 && r.top > 90 && r.top < 420;
-                                            });
-                                            if (!hasRightCompany) return '';
-                                        }
-                                        for (const h of document.querySelectorAll('h1, a[href*="/jobs/view/"], h2')) {
-                                            const r = h.getBoundingClientRect();
-                                            const t = (h.innerText || '').trim().split('\n')[0].trim();
-                                            if (r.left > 420 && r.top > 100 && !badHeading(t)) {
-                                                return t;
-                                            }
-                                        }
-                                        return '';
-                                    }""",
-                                    job_id,
-                                )
-                                if pane_txt and (
-                                    job_title[:18].lower() in pane_txt.lower()
-                                    or pane_txt[:18].lower() in job_title.lower()
-                                ):
-                                    switched = True
-                                    break
-                                page.wait_for_timeout(450)
-                        except Exception:
-                            switched = False
-
-                if not switched:
-                    page.goto(job_url, wait_until="domcontentloaded", timeout=20000)
-                    try:
-                        page.wait_for_selector("a[href*='/company/'], img[alt^='Company logo'], #job-details, div[class*='jobs-description']", timeout=6000)
-                    except Exception:
-                        pass
-
-                self._human_pause(page, 1400, 2200)
-                self._emit_live_frame(page)
-
-                # Extract refined title, company, company URL, and JD text in one DOM read
-                extract_detail_js = r"""(isView) => {
-                        let title = '';
-                        let company = '';
-                        let compHref = '';
-                        let paneJobId = '';
-                        const minLeft = isView ? 0 : 420;
-                        const badHeading = (t) => !t || /^\d+\s+notifications?$/i.test(t) || /^(use ai to assess.*|how your skills match.*|about the job|about the company|people you can reach out to|people also viewed|similar jobs.*|meet the hiring team.*|set alert.*|job search faster.*|application status.*)$/i.test(t);
-                        const badComp = (t) => !t || /^(follow|following|visit website|learn more|show all|show more|apply|easy apply|save|saved|share)$/i.test(t);
-
-                        if (isView) {
-                            const urlMatch = (window.location.href || '').match(/\/jobs\/view\/(\d+)/);
-                            if (urlMatch) paneJobId = urlMatch[1];
-                        } else {
-                            // On split-pane, ONLY trust right-pane DOM job link (URL ?currentJobId= changes before DOM renders!)
-                            for (const a of document.querySelectorAll('a[href*="/jobs/view/"]')) {
-                                const r = a.getBoundingClientRect();
-                                const hm = (a.href || '').match(/\/jobs\/view\/(\d+)/);
-                                if (r.left >= minLeft && r.top > 90 && r.top < 460 && hm) {
-                                    paneJobId = hm[1];
-                                    break;
-                                }
-                            }
-                        }
-
-                        // Prefer primary header link/H1 before generic H2 headings (avoids "Use AI to assess how you fit")
-                        for (const h of document.querySelectorAll('h1, a[href*="/jobs/view/"], h2')) {
-                            const r = h.getBoundingClientRect();
-                            const t = (h.innerText || '').trim().split('\n')[0].trim();
-                            if (r.left >= minLeft && r.top > 90 && r.width > 20 && r.height > 10 && !badHeading(t)) {
-                                title = t;
-                                if (!paneJobId && h.tagName === 'A' && h.href) {
-                                    const hm = h.href.match(/\/jobs\/view\/(\d+)/);
-                                    if (hm) paneJobId = hm[1];
-                                }
-                                break;
-                            }
-                        }
-                        // Prefer company link near the job header (top 80..520) before falling back lower on the page
-                        const compLinks = Array.from(document.querySelectorAll('a[href*="/company/"]'));
-                        for (const pass of [1, 2]) {
-                            for (const a of compLinks) {
-                                const r = a.getBoundingClientRect();
-                                const t = (a.innerText || '').trim().split('\n')[0].trim();
-                                const topOk = pass === 1 ? (r.top > 80 && r.top < 520) : (r.top > 80);
-                                if (r.left >= minLeft && topOk && !badComp(t)) {
-                                    company = t;
-                                    compHref = a.href;
-                                    break;
-                                }
-                            }
-                            if (company) break;
-                        }
-                        if (!company) {
-                            for (const im of document.querySelectorAll('img[alt^="Company logo"]')) {
-                                const r = im.getBoundingClientRect();
-                                if (r.left >= minLeft && r.top > 80 && r.top < 460 && im.alt) {
-                                    const cand = im.alt.replace(/^Company logo for,?\s*/i, '').replace(/\.$/, '').trim();
-                                    if (cand && !badComp(cand)) { company = cand; break; }
-                                }
-                            }
-                        }
-                        let jdText = '';
-                        for (const el of document.querySelectorAll('#job-details, div.jobs-description__content, div[class*="jobs-description"], [data-testid*="job-details"]')) {
-                            const r = el.getBoundingClientRect();
-                            if (r.left >= minLeft && (el.innerText || '').trim().length > 80) {
-                                jdText = (el.innerText || '').trim().slice(0, 8000);
-                                break;
-                            }
-                        }
-                        if (!jdText) {
-                            let best = '';
-                            for (const el of document.querySelectorAll('div, section, article')) {
-                                const r = el.getBoundingClientRect();
-                                if (r.left < minLeft || r.top < 80 || r.width < 320 || r.width > 980) continue;
-                                const txt = (el.innerText || '').trim();
-                                if (txt.length < 180 || txt.length > 14000) continue;
-                                const low = txt.toLowerCase();
-                                if (low.includes('about the job') || low.includes('responsibilities') || low.includes('requirements') || low.includes('qualifications')) {
-                                    if (!best || txt.length < best.length) best = txt;
-                                } else if (!best && txt.length > 300) {
-                                    best = txt;
-                                }
-                            }
-                            jdText = best.slice(0, 8000);
-                        }
-                        const paneEmpty = !isView && !company && !jdText && !paneJobId;
-                        return { title, company, compHref, paneJobId, paneEmpty, pageTitle: document.title || '', jdText };
-                    }"""
-                is_view_page = "/jobs/view/" in (page.url or "")
-                detail = page.evaluate(extract_detail_js, is_view_page)
-                pane_job_id = str(detail.get("paneJobId") or "").strip() if isinstance(detail, dict) else ""
-                pane_empty = bool(detail.get("paneEmpty")) if isinstance(detail, dict) else False
-                det_comp_raw = (detail.get("company") or "").strip() if isinstance(detail, dict) else ""
-                card_comp_raw = (item.get("company") or "").strip()
-                comp_mismatch = (
-                    not is_view_page
-                    and bool(card_comp_raw)
-                    and bool(det_comp_raw)
-                    and card_comp_raw.lower() not in det_comp_raw.lower()
-                    and det_comp_raw.lower() not in card_comp_raw.lower()
+            if loc_val.strip().lower() == "remote":
+                search_url = (
+                    f"https://www.linkedin.com/jobs/search/?keywords={kw_encoded}"
+                    f"&location=India&f_WT=2&f_AL=true&f_TPR=r{tpr_seconds}&sortBy=DD"
                 )
-                if (pane_job_id and job_id.isdigit() and pane_job_id != job_id) or pane_empty or comp_mismatch:
-                    reason = (
-                        f"job {pane_job_id} instead of {job_id}" if (pane_job_id and pane_job_id != job_id)
-                        else (f"company mismatch ({det_comp_raw} vs {card_comp_raw})" if comp_mismatch else "unhydrated right pane")
-                    )
-                    self._log(f"Split pane stale ({reason}) — opening direct job URL.")
-                    page.goto(job_url, wait_until="domcontentloaded", timeout=20000)
-                    try:
-                        page.wait_for_selector("a[href*='/company/'], img[alt^='Company logo'], #job-details, div[class*='jobs-description']", timeout=6000)
-                    except Exception:
-                        pass
+            else:
+                loc_encoded = quote_plus(loc_val)
+                search_url = (
+                    f"https://www.linkedin.com/jobs/search/?keywords={kw_encoded}"
+                    f"&location={loc_encoded}&f_AL=true&f_TPR=r{tpr_seconds}&sortBy=DD"
+                )
+            self._log(f"Opening LinkedIn Easy Apply search for '{loc_val}' (posted within {self.profile.posted_within_hours}h)...")
+            page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
+            # Wait for job cards in either new SDUI (componentkey) or classic LinkedIn search
+            try:
+                page.wait_for_selector(
+                    "div[role='button'][componentkey^='job-card-component-ref-'], a[href*='/jobs/view/'], div[data-job-id], li[data-occludable-job-id]",
+                    timeout=15000,
+                )
+            except Exception:
+                pass
+            self._human_pause(page, 2200, 3200)
+            li_url_low = str(getattr(page, "url", "") or "").lower()
+            try:
+                li_title_low = str(page.title() or "").lower()
+            except Exception:
+                li_title_low = ""
+            if any(t in li_url_low for t in ("/checkpoint", "recaptcha", "captcha")) or any(
+                t in li_title_low for t in ("security verification", "captcha")
+            ):
+                if not self._wait_if_verification_challenge(page, "LinkedIn Job Search", reload_url=search_url):
+                    return applied_so_far
+            self._snap(page, f"Loaded LinkedIn Jobs search ({loc_val})")
+
+            job_items = page.evaluate(extract_cards_js)
+            if not job_items and detect_verification_challenge(page):
+                if not self._wait_if_verification_challenge(page, "LinkedIn Job Search", reload_url=search_url):
+                    return applied_so_far
+                job_items = page.evaluate(extract_cards_js)
+            self._log(f"Found {len(job_items)} LinkedIn Easy Apply job cards in '{loc_val}' to inspect.")
+
+            for item in job_items:
+                if applied_so_far >= self.profile.max_jobs_per_cycle or self.stop_event.is_set():
+                    break
+                try:
+                    job_id = str(item.get("jobId") or "").strip()
+                    if job_id and job_id in seen_job_ids:
+                        continue
+                    if job_id:
+                        seen_job_ids.add(job_id)
+
+                    job_title = item["title"]
+                    job_url = item["href"]
+                    company = item.get("company") or "Unknown Company"
+                    if company.strip().lower() == job_title.strip().lower():
+                        company = "Unknown Company"
+
+                    if self._is_current_company(company):
+                        self._log(f"Skipped current company job: {job_title} at {company}")
+                        continue
+
+                    if self.tracker.has_applied(company=company, job_title=job_title, job_url=job_url, user_id=self.user_id):
+                        self._log(f"Skipped already applied: {job_title} at {company}")
+                        continue
+
+                    switched = False
+                    if item.get("componentKey"):
+                        card_loc = page.locator(f"div[role='button'][componentkey='{item['componentKey']}']").first
+                        if card_loc.count() > 0:
+                            try:
+                                card_loc.scroll_into_view_if_needed(timeout=3000)
+                                card_loc.click(timeout=4000)
+                                # Wait until right-pane DOM itself renders this job_id (LinkedIn updates ?currentJobId= before DOM hydrates)
+                                for _w in range(10):
+                                    if self.stop_event.is_set():
+                                        break
+                                    pane_txt = page.evaluate(
+                                        r"""(targetId) => {
+                                            const badHeading = (t) => !t || /^\d+\s+notifications?$/i.test(t) || /^(use ai to assess.*|how your skills match.*|about the job|about the company|people you can reach out to|people also viewed|similar jobs.*|meet the hiring team.*|set alert.*|job search faster.*)$/i.test(t);
+                                            if (targetId) {
+                                                const rightTarget = Array.from(document.querySelectorAll(`a[href*="/jobs/view/${targetId}"]`)).find(a => a.getBoundingClientRect().left > 420 && a.innerText.trim());
+                                                if (rightTarget) return rightTarget.innerText.trim().split('\n')[0].trim();
+                                                const otherRight = Array.from(document.querySelectorAll('a[href*="/jobs/view/"]')).find(a => {
+                                                    const r = a.getBoundingClientRect();
+                                                    const m = (a.href || '').match(/\/jobs\/view\/(\d+)/);
+                                                    return r.left > 420 && r.top > 90 && r.top < 420 && m && m[1] !== targetId;
+                                                });
+                                                if (otherRight) return '';
+                                                // If no target anchor yet on SDUI split-pane, check if right-pane company/logo is actually rendered
+                                                const hasRightCompany = Array.from(document.querySelectorAll('a[href*="/company/"], img[alt^="Company logo"]')).some(el => {
+                                                    const r = el.getBoundingClientRect();
+                                                    return r.left > 420 && r.top > 90 && r.top < 420;
+                                                });
+                                                if (!hasRightCompany) return '';
+                                            }
+                                            for (const h of document.querySelectorAll('h1, a[href*="/jobs/view/"], h2')) {
+                                                const r = h.getBoundingClientRect();
+                                                const t = (h.innerText || '').trim().split('\n')[0].trim();
+                                                if (r.left > 420 && r.top > 100 && !badHeading(t)) {
+                                                    return t;
+                                                }
+                                            }
+                                            return '';
+                                        }""",
+                                        job_id,
+                                    )
+                                    if pane_txt and (
+                                        job_title[:18].lower() in pane_txt.lower()
+                                        or pane_txt[:18].lower() in job_title.lower()
+                                    ):
+                                        switched = True
+                                        break
+                                    page.wait_for_timeout(450)
+                            except Exception:
+                                switched = False
+
+                    if not switched:
+                        page.goto(job_url, wait_until="domcontentloaded", timeout=20000)
+                        try:
+                            page.wait_for_selector("a[href*='/company/'], img[alt^='Company logo'], #job-details, div[class*='jobs-description']", timeout=6000)
+                        except Exception:
+                            pass
+
                     self._human_pause(page, 1400, 2200)
                     self._emit_live_frame(page)
-                    is_view_page = True
-                    detail = page.evaluate(extract_detail_js, True)
 
-                det_title = (detail.get("title") or "").strip() if isinstance(detail, dict) else ""
-                if det_title and not re.match(
-                    r"^(use ai to assess|how your skills match|about the job|about the company|people you can reach out to|people also viewed|similar jobs|meet the hiring team)",
-                    det_title,
-                    re.IGNORECASE,
-                ):
-                    # Only refine title if it matches the selected card (or we opened /jobs/view/ directly)
-                    if is_view_page or not job_title or job_title[:15].lower() in det_title.lower() or det_title[:15].lower() in job_title.lower():
-                        job_title = det_title
-                norm_title = re.sub(r"\s*\(verified job\)\s*", "", job_title, flags=re.IGNORECASE).strip().lower()
-                det_comp = (detail.get("company") or "").strip() if isinstance(detail, dict) else ""
-                det_comp_norm = re.sub(r"\s*\(verified job\)\s*", "", det_comp, flags=re.IGNORECASE).strip().lower()
-                if det_comp and det_comp_norm and det_comp_norm != norm_title:
-                    company = det_comp
-                if (
-                    company == "Unknown Company"
-                    or re.sub(r"\s*\(verified job\)\s*", "", company, flags=re.IGNORECASE).strip().lower() == norm_title
-                ) and "|" in (detail.get("pageTitle") or ""):
-                    # LinkedIn titles look like: "Job Title | Company Name | LinkedIn"
-                    # Never trust stale search page document.title unless title segment matches or we're on /jobs/view/
-                    parts = [p.strip() for p in detail["pageTitle"].split("|") if p.strip()]
-                    if len(parts) >= 2 and parts[-1].lower() == "linkedin":
-                        cand_title = parts[0].lower()
-                        cand_comp = parts[1] if len(parts) == 3 else parts[-2]
-                        if (is_view_page or norm_title[:12] in cand_title or cand_title[:12] in norm_title) and cand_comp.lower() != "linkedin":
-                            company = cand_comp
-                comp_href = detail.get("compHref") or ""
-                if self._is_current_company(company, comp_href):
-                    self._log(f"Skipped current company job: {job_title} at {company}")
-                    if "/jobs/view/" in (page.url or ""):
-                        page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
-                        self._human_pause(page, 1000, 1500)
-                    continue
-                jd_text = detail.get("jdText") or ""
-                hr_emails = extract_hr_emails(jd_text)
-                hr_email = ", ".join(hr_emails[:2])
-                if hr_email:
-                    self.tracker.record_hr_contact(
-                        company=company,
-                        hr_email=hr_email,
-                        job_title=job_title,
-                        job_url=job_url,
-                        platform="linkedin",
-                        user_id=self.user_id,
+                    # Extract refined title, company, company URL, and JD text in one DOM read
+                    extract_detail_js = r"""(isView) => {
+                            let title = '';
+                            let company = '';
+                            let compHref = '';
+                            let paneJobId = '';
+                            const minLeft = isView ? 0 : 420;
+                            const badHeading = (t) => !t || /^\d+\s+notifications?$/i.test(t) || /^(use ai to assess.*|how your skills match.*|about the job|about the company|people you can reach out to|people also viewed|similar jobs.*|meet the hiring team.*|set alert.*|job search faster.*|application status.*)$/i.test(t);
+                            const badComp = (t) => !t || /^(follow|following|visit website|learn more|show all|show more|apply|easy apply|save|saved|share)$/i.test(t);
+
+                            if (isView) {
+                                const urlMatch = (window.location.href || '').match(/\/jobs\/view\/(\d+)/);
+                                if (urlMatch) paneJobId = urlMatch[1];
+                            } else {
+                                // On split-pane, ONLY trust right-pane DOM job link (URL ?currentJobId= changes before DOM renders!)
+                                for (const a of document.querySelectorAll('a[href*="/jobs/view/"]')) {
+                                    const r = a.getBoundingClientRect();
+                                    const hm = (a.href || '').match(/\/jobs\/view\/(\d+)/);
+                                    if (r.left >= minLeft && r.top > 90 && r.top < 460 && hm) {
+                                        paneJobId = hm[1];
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // Prefer primary header link/H1 before generic H2 headings (avoids "Use AI to assess how you fit")
+                            for (const h of document.querySelectorAll('h1, a[href*="/jobs/view/"], h2')) {
+                                const r = h.getBoundingClientRect();
+                                const t = (h.innerText || '').trim().split('\n')[0].trim();
+                                if (r.left >= minLeft && r.top > 90 && r.width > 20 && r.height > 10 && !badHeading(t)) {
+                                    title = t;
+                                    if (!paneJobId && h.tagName === 'A' && h.href) {
+                                        const hm = h.href.match(/\/jobs\/view\/(\d+)/);
+                                        if (hm) paneJobId = hm[1];
+                                    }
+                                    break;
+                                }
+                            }
+                            // Prefer company link near the job header (top 80..520) before falling back lower on the page
+                            const compLinks = Array.from(document.querySelectorAll('a[href*="/company/"]'));
+                            for (const pass of [1, 2]) {
+                                for (const a of compLinks) {
+                                    const r = a.getBoundingClientRect();
+                                    const t = (a.innerText || '').trim().split('\n')[0].trim();
+                                    const topOk = pass === 1 ? (r.top > 80 && r.top < 520) : (r.top > 80);
+                                    if (r.left >= minLeft && topOk && !badComp(t)) {
+                                        company = t;
+                                        compHref = a.href;
+                                        break;
+                                    }
+                                }
+                                if (company) break;
+                            }
+                            if (!company) {
+                                for (const im of document.querySelectorAll('img[alt^="Company logo"]')) {
+                                    const r = im.getBoundingClientRect();
+                                    if (r.left >= minLeft && r.top > 80 && r.top < 460 && im.alt) {
+                                        const cand = im.alt.replace(/^Company logo for,?\s*/i, '').replace(/\.$/, '').trim();
+                                        if (cand && !badComp(cand)) { company = cand; break; }
+                                    }
+                                }
+                            }
+                            let jdText = '';
+                            for (const el of document.querySelectorAll('#job-details, div.jobs-description__content, div[class*="jobs-description"], [data-testid*="job-details"]')) {
+                                const r = el.getBoundingClientRect();
+                                if (r.left >= minLeft && (el.innerText || '').trim().length > 80) {
+                                    jdText = (el.innerText || '').trim().slice(0, 8000);
+                                    break;
+                                }
+                            }
+                            if (!jdText) {
+                                let best = '';
+                                for (const el of document.querySelectorAll('div, section, article')) {
+                                    const r = el.getBoundingClientRect();
+                                    if (r.left < minLeft || r.top < 80 || r.width < 320 || r.width > 980) continue;
+                                    const txt = (el.innerText || '').trim();
+                                    if (txt.length < 180 || txt.length > 14000) continue;
+                                    const low = txt.toLowerCase();
+                                    if (low.includes('about the job') || low.includes('responsibilities') || low.includes('requirements') || low.includes('qualifications')) {
+                                        if (!best || txt.length < best.length) best = txt;
+                                    } else if (!best && txt.length > 300) {
+                                        best = txt;
+                                    }
+                                }
+                                jdText = best.slice(0, 8000);
+                            }
+                            const paneEmpty = !isView && !company && !jdText && !paneJobId;
+                            return { title, company, compHref, paneJobId, paneEmpty, pageTitle: document.title || '', jdText };
+                        }"""
+                    is_view_page = "/jobs/view/" in (page.url or "")
+                    detail = page.evaluate(extract_detail_js, is_view_page)
+                    pane_job_id = str(detail.get("paneJobId") or "").strip() if isinstance(detail, dict) else ""
+                    pane_empty = bool(detail.get("paneEmpty")) if isinstance(detail, dict) else False
+                    det_comp_raw = (detail.get("company") or "").strip() if isinstance(detail, dict) else ""
+                    card_comp_raw = (item.get("company") or "").strip()
+                    comp_mismatch = (
+                        not is_view_page
+                        and bool(card_comp_raw)
+                        and bool(det_comp_raw)
+                        and card_comp_raw.lower() not in det_comp_raw.lower()
+                        and det_comp_raw.lower() not in card_comp_raw.lower()
                     )
-                    self._log(f"Extracted HR email for {company}: {hr_email}", event_type="job_tracked")
-
-                if self.tracker.has_applied(company=company, job_title=job_title, job_url=job_url, user_id=self.user_id):
-                    self._log(f"Skipped already applied: {job_title} at {company}")
-                    continue
-
-                ct_key = (company.strip().lower(), job_title.strip().lower())
-                if ct_key in seen_company_titles and company != "Unknown Company":
-                    self._log(f"Skipped duplicate card in cycle: {job_title} at {company}")
-                    continue
-                seen_company_titles.add(ct_key)
-
-                match_res = score_job_with_ai(self.llm, job_title, company, jd_text, self.profile)
-                match_score = int(match_res.get("score") or 0)
-                match_reason = str(match_res.get("reason") or "")
-                if not match_res.get("ok"):
-                    self._log(f"Skipped job ({match_reason}): {job_title} at {company}")
-                    if "/jobs/view/" in (page.url or ""):
-                        page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
-                        self._human_pause(page, 1000, 1500)
-                    continue
-                self._log(f"JD Match ({match_reason}): {job_title} at {company}")
-
-                # Wait up to 6s for the Easy Apply button to hydrate in the detail pane
-                easy_sel = "button[aria-label*='Easy Apply']:visible, button.jobs-apply-button:has-text('Easy Apply'):visible"
-                try:
-                    page.wait_for_selector(easy_sel, state="visible", timeout=6000)
-                except Exception:
-                    pass
-                easy_btn = page.locator(easy_sel).first
-                if easy_btn.count() == 0:
-                    self._log(f"Skipped (no Easy Apply button): {job_title} at {company}")
-                    if "/jobs/view/" in (page.url or ""):
-                        page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
-                        self._human_pause(page, 1200, 1800)
-                    continue
-
-                self._log(f"Applying via Easy Apply: {job_title} at {company}")
-                easy_btn.scroll_into_view_if_needed(timeout=4000)
-                easy_btn.click(timeout=5000)
-                self._human_pause(page, 1600, 2400)
-
-                # Wait up to 8s for buttons inside Easy Apply modal (<dialog open>, .jobs-easy-apply-modal, or dialog with form)
-                modal_wait_sel = (
-                    "dialog[open] button:has-text('Next'), "
-                    "dialog[open] button:has-text('Review'), "
-                    "dialog[open] button:has-text('Submit application'), "
-                    "dialog[open] button:has-text('Continue applying'), "
-                    "div.jobs-easy-apply-modal button:has-text('Next'), "
-                    "div.jobs-easy-apply-modal button:has-text('Review'), "
-                    "div.jobs-easy-apply-modal button:has-text('Submit application'), "
-                    "div[role='dialog'] button:has-text('Next'), "
-                    "div[role='dialog'] button:has-text('Submit application')"
-                )
-                modal_sel = (
-                    "dialog[open]:has(form, button:has-text('Next'), button:has-text('Review'), button:has-text('Submit'), button:has-text('Continue applying')), "
-                    "div.jobs-easy-apply-modal, "
-                    "div[role='dialog']:has(form, button:has-text('Next'), button:has-text('Review'), button:has-text('Submit application'))"
-                )
-                try:
-                    page.wait_for_selector(modal_wait_sel, state="visible", timeout=8000)
-                except Exception:
-                    rec = self._ask_ai_recovery_action(
-                        page,
-                        "LinkedIn Easy Apply button clicked",
-                        job_title,
-                        company,
-                        "Easy Apply modal/dialog did not appear cleanly within 8s",
-                    )
-                    modal_opened = False
-                    if rec.get("executed", 0) > 0:
+                    if (pane_job_id and job_id.isdigit() and pane_job_id != job_id) or pane_empty or comp_mismatch:
+                        reason = (
+                            f"job {pane_job_id} instead of {job_id}" if (pane_job_id and pane_job_id != job_id)
+                            else (f"company mismatch ({det_comp_raw} vs {card_comp_raw})" if comp_mismatch else "unhydrated right pane")
+                        )
+                        self._log(f"Split pane stale ({reason}) — opening direct job URL.")
+                        page.goto(job_url, wait_until="domcontentloaded", timeout=20000)
                         try:
-                            page.wait_for_selector(modal_wait_sel, state="visible", timeout=5000)
-                            modal_opened = True
+                            page.wait_for_selector("a[href*='/company/'], img[alt^='Company logo'], #job-details, div[class*='jobs-description']", timeout=6000)
                         except Exception:
-                            modal_opened = False
-                    if not modal_opened:
-                        self._log(f"Easy Apply modal did not open for {job_title} at {company}")
-                        self._dismiss_linkedin_modal(page)
+                            pass
+                        self._human_pause(page, 1400, 2200)
+                        self._emit_live_frame(page)
+                        is_view_page = True
+                        detail = page.evaluate(extract_detail_js, True)
+
+                    det_title = (detail.get("title") or "").strip() if isinstance(detail, dict) else ""
+                    if det_title and not re.match(
+                        r"^(use ai to assess|how your skills match|about the job|about the company|people you can reach out to|people also viewed|similar jobs|meet the hiring team)",
+                        det_title,
+                        re.IGNORECASE,
+                    ):
+                        # Only refine title if it matches the selected card (or we opened /jobs/view/ directly)
+                        if is_view_page or not job_title or job_title[:15].lower() in det_title.lower() or det_title[:15].lower() in job_title.lower():
+                            job_title = det_title
+                    norm_title = re.sub(r"\s*\(verified job\)\s*", "", job_title, flags=re.IGNORECASE).strip().lower()
+                    det_comp = (detail.get("company") or "").strip() if isinstance(detail, dict) else ""
+                    det_comp_norm = re.sub(r"\s*\(verified job\)\s*", "", det_comp, flags=re.IGNORECASE).strip().lower()
+                    if det_comp and det_comp_norm and det_comp_norm != norm_title:
+                        company = det_comp
+                    if (
+                        company == "Unknown Company"
+                        or re.sub(r"\s*\(verified job\)\s*", "", company, flags=re.IGNORECASE).strip().lower() == norm_title
+                    ) and "|" in (detail.get("pageTitle") or ""):
+                        # LinkedIn titles look like: "Job Title | Company Name | LinkedIn"
+                        # Never trust stale search page document.title unless title segment matches or we're on /jobs/view/
+                        parts = [p.strip() for p in detail["pageTitle"].split("|") if p.strip()]
+                        if len(parts) >= 2 and parts[-1].lower() == "linkedin":
+                            cand_title = parts[0].lower()
+                            cand_comp = parts[1] if len(parts) == 3 else parts[-2]
+                            if (is_view_page or norm_title[:12] in cand_title or cand_title[:12] in norm_title) and cand_comp.lower() != "linkedin":
+                                company = cand_comp
+                    comp_href = detail.get("compHref") or ""
+                    if self._is_current_company(company, comp_href):
+                        self._log(f"Skipped current company job: {job_title} at {company}")
+                        if "/jobs/view/" in (page.url or ""):
+                            page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                            self._human_pause(page, 1000, 1500)
+                        continue
+                    jd_text = detail.get("jdText") or ""
+                    hr_emails = extract_hr_emails(jd_text)
+                    hr_email = ", ".join(hr_emails[:2])
+                    if hr_email:
+                        self.tracker.record_hr_contact(
+                            company=company,
+                            hr_email=hr_email,
+                            job_title=job_title,
+                            job_url=job_url,
+                            platform="linkedin",
+                            user_id=self.user_id,
+                        )
+                        self._log(f"Extracted HR email for {company}: {hr_email}", event_type="job_tracked")
+
+                    if self.tracker.has_applied(company=company, job_title=job_title, job_url=job_url, user_id=self.user_id):
+                        self._log(f"Skipped already applied: {job_title} at {company}")
+                        continue
+
+                    ct_key = (company.strip().lower(), job_title.strip().lower())
+                    if ct_key in seen_company_titles and company != "Unknown Company":
+                        self._log(f"Skipped duplicate card in cycle: {job_title} at {company}")
+                        continue
+                    seen_company_titles.add(ct_key)
+
+                    match_res = score_job_with_ai(self.llm, job_title, company, jd_text, self.profile)
+                    match_score = int(match_res.get("score") or 0)
+                    match_reason = str(match_res.get("reason") or "")
+                    if not match_res.get("ok"):
+                        self._log(f"Skipped job ({match_reason}): {job_title} at {company}")
+                        if "/jobs/view/" in (page.url or ""):
+                            page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                            self._human_pause(page, 1000, 1500)
+                        continue
+                    self._log(f"JD Match ({match_reason}): {job_title} at {company}")
+
+                    # Wait up to 6s for the Easy Apply button to hydrate in the detail pane
+                    easy_sel = "button[aria-label*='Easy Apply']:visible, button.jobs-apply-button:has-text('Easy Apply'):visible"
+                    try:
+                        page.wait_for_selector(easy_sel, state="visible", timeout=6000)
+                    except Exception:
+                        pass
+                    easy_btn = page.locator(easy_sel).first
+                    if easy_btn.count() == 0:
+                        self._log(f"Skipped (no Easy Apply button): {job_title} at {company}")
                         if "/jobs/view/" in (page.url or ""):
                             page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
                             self._human_pause(page, 1200, 1800)
                         continue
 
-                submitted = False
-                last_sig = ""
-                stagnant_steps = 0
-                ai_recoveries_used = 0
-                modal_exit_reason = "Reached 14-step limit without Submit button"
-                for _modal_step in range(14):
-                    if self.stop_event.is_set():
-                        modal_exit_reason = "Stopped by user"
-                        break
-                    modal = page.locator(modal_sel).first
-                    if modal.count() == 0:
-                        modal_exit_reason = "Easy Apply modal closed unexpectedly"
-                        break
+                    self._log(f"Applying via Easy Apply: {job_title} at {company}")
+                    easy_btn.scroll_into_view_if_needed(timeout=4000)
+                    easy_btn.click(timeout=5000)
+                    self._human_pause(page, 1600, 2400)
 
-                    # Handle LinkedIn safety reminder popup if shown before form
-                    cont_btn = modal.locator("button:has-text('Continue applying')").first
-                    if cont_btn.count() > 0 and cont_btn.is_visible():
-                        self._log(f"Easy Apply step {_modal_step + 1}: clicking 'Continue applying'")
-                        cont_btn.click(timeout=4000)
-                        self._human_pause(page, 900, 1400)
-                        continue
+                    # Wait up to 8s for buttons inside Easy Apply modal (<dialog open>, .jobs-easy-apply-modal, or dialog with form)
+                    modal_wait_sel = (
+                        "dialog[open] button:has-text('Next'), "
+                        "dialog[open] button:has-text('Review'), "
+                        "dialog[open] button:has-text('Submit application'), "
+                        "dialog[open] button:has-text('Continue applying'), "
+                        "div.jobs-easy-apply-modal button:has-text('Next'), "
+                        "div.jobs-easy-apply-modal button:has-text('Review'), "
+                        "div.jobs-easy-apply-modal button:has-text('Submit application'), "
+                        "div[role='dialog'] button:has-text('Next'), "
+                        "div[role='dialog'] button:has-text('Submit application')"
+                    )
+                    modal_sel = (
+                        "dialog[open]:has(form, button:has-text('Next'), button:has-text('Review'), button:has-text('Submit'), button:has-text('Continue applying')), "
+                        "div.jobs-easy-apply-modal, "
+                        "div[role='dialog']:has(form, button:has-text('Next'), button:has-text('Review'), button:has-text('Submit application'))"
+                    )
+                    try:
+                        page.wait_for_selector(modal_wait_sel, state="visible", timeout=8000)
+                    except Exception:
+                        rec = self._ask_ai_recovery_action(
+                            page,
+                            "LinkedIn Easy Apply button clicked",
+                            job_title,
+                            company,
+                            "Easy Apply modal/dialog did not appear cleanly within 8s",
+                        )
+                        modal_opened = False
+                        if rec.get("executed", 0) > 0:
+                            try:
+                                page.wait_for_selector(modal_wait_sel, state="visible", timeout=5000)
+                                modal_opened = True
+                            except Exception:
+                                modal_opened = False
+                        if not modal_opened:
+                            self._log(f"Easy Apply modal did not open for {job_title} at {company}")
+                            self._dismiss_linkedin_modal(page)
+                            if "/jobs/view/" in (page.url or ""):
+                                page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                                self._human_pause(page, 1200, 1800)
+                            continue
 
-                    fields = page.evaluate(_EXTRACT_MODAL_FIELDS_JS, "dialog[open], div.jobs-easy-apply-modal, div[role='dialog']")
-                    answers = self._resolve_field_answers(fields)
-                    self._fill_modal_fields(page, modal_sel, fields, answers)
-                    self._human_pause(page, 500, 900)
-                    self._emit_live_frame(page)
+                    submitted = False
+                    last_sig = ""
+                    stagnant_steps = 0
+                    ai_recoveries_used = 0
+                    modal_exit_reason = "Reached 14-step limit without Submit button"
+                    for _modal_step in range(14):
+                        if self.stop_event.is_set():
+                            modal_exit_reason = "Stopped by user"
+                            break
+                        modal = page.locator(modal_sel).first
+                        if modal.count() == 0:
+                            modal_exit_reason = "Easy Apply modal closed unexpectedly"
+                            break
 
-                    sig = json.dumps([(f["id"], f["label"], f.get("value", "")) for f in fields], sort_keys=True)
-                    if sig == last_sig:
-                        stagnant_steps += 1
-                        if stagnant_steps >= 1 and ai_recoveries_used < 2:
+                        # Handle LinkedIn safety reminder popup if shown before form
+                        cont_btn = modal.locator("button:has-text('Continue applying')").first
+                        if cont_btn.count() > 0 and cont_btn.is_visible():
+                            self._log(f"Easy Apply step {_modal_step + 1}: clicking 'Continue applying'")
+                            cont_btn.click(timeout=4000)
+                            self._human_pause(page, 900, 1400)
+                            continue
+
+                        fields = page.evaluate(_EXTRACT_MODAL_FIELDS_JS, "dialog[open], div.jobs-easy-apply-modal, div[role='dialog']")
+                        answers = self._resolve_field_answers(fields)
+                        self._fill_modal_fields(page, modal_sel, fields, answers)
+                        self._human_pause(page, 500, 900)
+                        self._emit_live_frame(page)
+
+                        sig = json.dumps([(f["id"], f["label"], f.get("value", "")) for f in fields], sort_keys=True)
+                        if sig == last_sig:
+                            stagnant_steps += 1
+                            if stagnant_steps >= 1 and ai_recoveries_used < 2:
+                                ai_recoveries_used += 1
+                                rec = self._ask_ai_recovery_action(
+                                    page,
+                                    f"LinkedIn Easy Apply step {_modal_step + 1}",
+                                    job_title,
+                                    company,
+                                    "Form did not advance to the next step after filling fields and clicking Next/Review",
+                                    fields=fields,
+                                )
+                                if rec.get("status") == "done_submitted":
+                                    submitted = True
+                                    break
+                                if rec.get("status") == "give_up":
+                                    modal_exit_reason = f"AI gave up on step {_modal_step + 1}: {rec.get('analysis') or 'Blocked'}"
+                                    break
+                                if rec.get("executed", 0) > 0:
+                                    stagnant_steps = 0
+                                    continue
+                            if stagnant_steps >= 3:
+                                err_txt = ""
+                                try:
+                                    err_el = modal.locator("p.artdeco-inline-feedback__message, span[role='alert'], div[class*='error']").first
+                                    if err_el.count() > 0:
+                                        err_txt = (err_el.inner_text(timeout=1000) or "").strip()
+                                except Exception:
+                                    pass
+                                unfilled_lbls = [f.get("label", "?")[:40] for f in fields if not f.get("value")][:3]
+                                modal_exit_reason = f"Stuck on step {_modal_step + 1}" + (f" ({err_txt})" if err_txt else (f" (unfilled: {', '.join(unfilled_lbls)})" if unfilled_lbls else ""))
+                                break
+                        else:
+                            last_sig = sig
+                            stagnant_steps = 0
+
+                        submit_btn = modal.locator(
+                            "button:has-text('Submit application'):visible, button[aria-label*='Submit']:visible, button:text-is('Submit'):visible"
+                        ).first
+                        if submit_btn.count() > 0 and submit_btn.is_enabled():
+                            self._log(f"Easy Apply step {_modal_step + 1}: clicking Submit application ({len(fields)} field(s))")
+                            submit_btn.scroll_into_view_if_needed(timeout=3000)
+                            submit_btn.click(timeout=4000)
+                            self._human_pause(page, 2200, 3200)
+                            submitted = True
+                            break
+
+                        review_btn = modal.locator("button:has-text('Review'):visible").first
+                        if review_btn.count() > 0 and review_btn.is_enabled():
+                            self._log(f"Easy Apply step {_modal_step + 1}: clicking Review ({len(fields)} field(s))")
+                            review_btn.scroll_into_view_if_needed(timeout=3000)
+                            review_btn.click(timeout=4000)
+                            self._human_pause(page, 1100, 1700)
+                            continue
+
+                        next_btn = modal.locator("button:has-text('Next'):visible, button[aria-label*='Continue to next']:visible").first
+                        if next_btn.count() > 0 and next_btn.is_enabled():
+                            self._log(f"Easy Apply step {_modal_step + 1}: clicking Next ({len(fields)} field(s))")
+                            next_btn.scroll_into_view_if_needed(timeout=3000)
+                            next_btn.click(timeout=4000)
+                            self._human_pause(page, 1100, 1700)
+                            continue
+
+                        if ai_recoveries_used < 2:
                             ai_recoveries_used += 1
                             rec = self._ask_ai_recovery_action(
                                 page,
                                 f"LinkedIn Easy Apply step {_modal_step + 1}",
                                 job_title,
                                 company,
-                                "Form did not advance to the next step after filling fields and clicking Next/Review",
+                                "No enabled Next, Review, or Submit button visible",
                                 fields=fields,
                             )
                             if rec.get("status") == "done_submitted":
                                 submitted = True
                                 break
-                            if rec.get("status") == "give_up":
-                                modal_exit_reason = f"AI gave up on step {_modal_step + 1}: {rec.get('analysis') or 'Blocked'}"
-                                break
                             if rec.get("executed", 0) > 0:
-                                stagnant_steps = 0
                                 continue
-                        if stagnant_steps >= 3:
-                            err_txt = ""
-                            try:
-                                err_el = modal.locator("p.artdeco-inline-feedback__message, span[role='alert'], div[class*='error']").first
-                                if err_el.count() > 0:
-                                    err_txt = (err_el.inner_text(timeout=1000) or "").strip()
-                            except Exception:
-                                pass
-                            unfilled_lbls = [f.get("label", "?")[:40] for f in fields if not f.get("value")][:3]
-                            modal_exit_reason = f"Stuck on step {_modal_step + 1}" + (f" ({err_txt})" if err_txt else (f" (unfilled: {', '.join(unfilled_lbls)})" if unfilled_lbls else ""))
-                            break
-                    else:
-                        last_sig = sig
-                        stagnant_steps = 0
-
-                    submit_btn = modal.locator(
-                        "button:has-text('Submit application'):visible, button[aria-label*='Submit']:visible, button:text-is('Submit'):visible"
-                    ).first
-                    if submit_btn.count() > 0 and submit_btn.is_enabled():
-                        self._log(f"Easy Apply step {_modal_step + 1}: clicking Submit application ({len(fields)} field(s))")
-                        submit_btn.scroll_into_view_if_needed(timeout=3000)
-                        submit_btn.click(timeout=4000)
-                        self._human_pause(page, 2200, 3200)
-                        submitted = True
+                        modal_exit_reason = f"No enabled Next/Review/Submit button on step {_modal_step + 1} ({len(fields)} field(s))"
                         break
 
-                    review_btn = modal.locator("button:has-text('Review'):visible").first
-                    if review_btn.count() > 0 and review_btn.is_enabled():
-                        self._log(f"Easy Apply step {_modal_step + 1}: clicking Review ({len(fields)} field(s))")
-                        review_btn.scroll_into_view_if_needed(timeout=3000)
-                        review_btn.click(timeout=4000)
-                        self._human_pause(page, 1100, 1700)
-                        continue
-
-                    next_btn = modal.locator("button:has-text('Next'):visible, button[aria-label*='Continue to next']:visible").first
-                    if next_btn.count() > 0 and next_btn.is_enabled():
-                        self._log(f"Easy Apply step {_modal_step + 1}: clicking Next ({len(fields)} field(s))")
-                        next_btn.scroll_into_view_if_needed(timeout=3000)
-                        next_btn.click(timeout=4000)
-                        self._human_pause(page, 1100, 1700)
-                        continue
-
-                    if ai_recoveries_used < 2:
-                        ai_recoveries_used += 1
-                        rec = self._ask_ai_recovery_action(
-                            page,
-                            f"LinkedIn Easy Apply step {_modal_step + 1}",
-                            job_title,
-                            company,
-                            "No enabled Next, Review, or Submit button visible",
-                            fields=fields,
+                    if submitted:
+                        self.tracker.record_application(
+                            platform="linkedin",
+                            company=company,
+                            job_title=job_title,
+                            job_url=job_url,
+                            status="applied",
+                            notes=match_reason[:220],
+                            hr_email=hr_email,
+                            match_score=match_score,
+                            user_id=self.user_id,
                         )
-                        if rec.get("status") == "done_submitted":
-                            submitted = True
-                            break
-                        if rec.get("executed", 0) > 0:
-                            continue
-                    modal_exit_reason = f"No enabled Next/Review/Submit button on step {_modal_step + 1} ({len(fields)} field(s))"
-                    break
+                        applied_so_far += 1
+                        self._log(f"SUCCESS: Applied to {job_title} at {company}!", event_type="job_tracked")
+                        self._snap(page, f"Applied: {company}")
 
-                if submitted:
-                    self.tracker.record_application(
-                        platform="linkedin",
-                        company=company,
-                        job_title=job_title,
-                        job_url=job_url,
-                        status="applied",
-                        notes=match_reason[:220],
-                        hr_email=hr_email,
-                        match_score=match_score,
-                        user_id=self.user_id,
-                    )
-                    applied_so_far += 1
-                    self._log(f"SUCCESS: Applied to {job_title} at {company}!", event_type="job_tracked")
-                    self._snap(page, f"Applied: {company}")
-
-                    try:
-                        done_btn = page.locator("dialog button[aria-label='Dismiss'], dialog button:has-text('Done'), div[role='dialog'] button[aria-label='Dismiss']").first
-                        if done_btn.count() > 0 and done_btn.is_visible():
-                            done_btn.click(timeout=3000)
-                            page.wait_for_timeout(500)
-                    except Exception:
-                        pass
-
-                    if self.profile.enable_referrals:
-                        ref_page = page.context.new_page()
                         try:
-                            self._send_linkedin_referrals(ref_page, comp_href, company, job_title)
-                        finally:
-                            try:
-                                ref_page.close()
-                            except Exception:
-                                pass
+                            done_btn = page.locator("dialog button[aria-label='Dismiss'], dialog button:has-text('Done'), div[role='dialog'] button[aria-label='Dismiss']").first
+                            if done_btn.count() > 0 and done_btn.is_visible():
+                                done_btn.click(timeout=3000)
+                                page.wait_for_timeout(500)
+                        except Exception:
+                            pass
 
-                    # If clicking Easy Apply navigated to /jobs/view/..., return to the search results page for the next card
-                    if "/jobs/view/" in (page.url or ""):
-                        page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
-                        self._human_pause(page, 1400, 2200)
-                else:
-                    self._log(f"Easy Apply not submitted for {job_title} at {company}: {modal_exit_reason}")
-                    self._snap(page, f"Easy Apply Incomplete: {company}")
+                        if self.profile.enable_referrals:
+                            ref_page = page.context.new_page()
+                            try:
+                                self._send_linkedin_referrals(ref_page, comp_href, company, job_title)
+                            finally:
+                                try:
+                                    ref_page.close()
+                                except Exception:
+                                    pass
+
+                        # If clicking Easy Apply navigated to /jobs/view/..., return to the search results page for the next card
+                        if "/jobs/view/" in (page.url or ""):
+                            page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                            self._human_pause(page, 1400, 2200)
+                    else:
+                        self._log(f"Easy Apply not submitted for {job_title} at {company}: {modal_exit_reason}")
+                        self._snap(page, f"Easy Apply Incomplete: {company}")
+                        self._dismiss_linkedin_modal(page)
+                        if "/jobs/view/" in (page.url or ""):
+                            page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+                            self._human_pause(page, 1200, 2000)
+                except Exception as exc:
+                    err_low = str(exc).lower()
+                    if "target crashed" in err_low or "target closed" in err_low or "browser has been closed" in err_low:
+                        self._log(f"Browser tab crashed ({exc}) — ending cycle cleanly to prevent cascade errors.")
+                        break
+                    self._log(f"LinkedIn card error: {exc}")
                     self._dismiss_linkedin_modal(page)
-                    if "/jobs/view/" in (page.url or ""):
-                        page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
-                        self._human_pause(page, 1200, 2000)
-            except Exception as exc:
-                err_low = str(exc).lower()
-                if "target crashed" in err_low or "target closed" in err_low or "browser has been closed" in err_low:
-                    self._log(f"Browser tab crashed ({exc}) — ending cycle cleanly to prevent cascade errors.")
-                    break
-                self._log(f"LinkedIn card error: {exc}")
-                self._dismiss_linkedin_modal(page)
-                continue
+                    continue
         return applied_so_far
 
     def _fill_naukri_chat_input(self, job_page: Page, answer: str) -> None:
@@ -3099,9 +3121,21 @@ Return ONLY JSON:
         parsed_exp = _parse_user_experience(self.profile.experience_years)
         exp_int = max(0, min(30, int(round(parsed_exp)))) if parsed_exp is not None else None
         exp_qs = f"experience={exp_int}&" if exp_int is not None else ""
-        url = f"https://www.naukri.com/{slug}-jobs?{exp_qs}jobAge=1"
+        city_locs = [
+            c for c in _parse_user_locations(self.profile.locations)
+            if c.lower() not in {"india", "all", "anywhere", "all india", "pan india", "remote"}
+        ]
+        loc_part = ""
+        if city_locs:
+            loc_slug = "-".join(
+                re.sub(r"[^a-z0-9]+", "-", c.lower()).strip("-") for c in city_locs[:3]
+            ).strip("-")[:60]
+            if loc_slug:
+                loc_part = f"-in-{loc_slug}"
+        url = f"https://www.naukri.com/{slug}-jobs{loc_part}?{exp_qs}jobAge=1"
         exp_desc = f"0-{exp_int} yrs, " if exp_int is not None else ""
-        self._log(f"Opening Naukri search ({exp_desc}posted within 1 day): {url}")
+        loc_desc = f"{', '.join(city_locs[:3])}, " if city_locs else ""
+        self._log(f"Opening Naukri search ({loc_desc}{exp_desc}posted within 1 day): {url}")
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
         self._human_pause(page, 2200, 3200)
 

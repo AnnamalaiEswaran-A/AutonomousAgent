@@ -1549,3 +1549,55 @@ def test_hunt_linkedin_rejects_stale_split_pane_job_id_and_ai_upsell_heading(tmp
     assert not any("Stale Corp" in m for m in logs)
 
 
+def test_hunt_linkedin_and_naukri_use_parsed_user_locations(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _DummyLLM:
+        def generate(self, *_a, **_kw):
+            raise AssertionError("No LLM call needed")
+
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(
+            keywords=".net developer",
+            experience_years="2",
+            locations="Chennai, Bengaluru, Remote",
+            platforms=["linkedin", "naukri"],
+        ),
+        tracker=JobTrackerDB(tmp_path / "locs.db"),
+        llm=_DummyLLM(),  # type: ignore[arg-type]
+        recorder=RunRecorder.create(tmp_path / "runs", "Locations test"),
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_locs",
+    )
+    hunter._ensure_linkedin_login = lambda _p: True  # type: ignore[method-assign]
+
+    visited = []
+    fake_page = MagicMock()
+    fake_page.url = "https://www.linkedin.com/jobs/search/"
+    fake_page.title.return_value = "Jobs"
+    fake_page.goto.side_effect = lambda u, **_kw: visited.append(u)
+    fake_page.evaluate.return_value = []
+    fake_page.locator.return_value.first.count.return_value = 0
+
+    hunter._hunt_linkedin(fake_page, 0)
+    assert any("location=Chennai&" in u for u in visited)
+    assert any("location=Bengaluru&" in u for u in visited)
+    assert any("f_WT=2" in u for u in visited)
+
+    nk_visited = []
+    nk_page = MagicMock()
+    nk_page.title.return_value = "Naukri"
+    nk_page.goto.side_effect = lambda u, **_kw: nk_visited.append(u)
+    nk_page.evaluate.return_value = []
+    nk_page.locator.return_value.first.count.return_value = 0
+    hunter._apply_naukri_experience_slider = lambda _p, _e: None  # type: ignore[method-assign]
+    hunter._hunt_naukri(nk_page, 0)
+    assert nk_visited[0] == "https://www.naukri.com/net-developer-jobs-in-chennai-bengaluru?experience=2&jobAge=1"
+
+
+

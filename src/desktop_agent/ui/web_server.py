@@ -103,9 +103,10 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     .tab-btn { position:relative; background:#131a2e; border:1px solid var(--border); color:var(--muted); border-radius:10px; padding:9px 16px; cursor:pointer; font-weight:600; white-space:nowrap; transition:all .2s ease; box-shadow:none; }
     .tab-btn.active { background:linear-gradient(135deg, #0284c7, #0ea5e9); color:#fff; border-color:transparent; box-shadow:0 4px 14px rgba(14, 165, 233, 0.25); }
     .tab-info-icon { display:inline-flex; align-items:center; justify-content:center; width:16px; height:16px; margin-left:6px; border-radius:999px; font-size:10px; font-weight:700; background:rgba(148,163,184,0.22); color:inherit; vertical-align:middle; }
-    .tab-explain { max-width:1440px; margin:10px auto 0 auto; padding:0 24px; }
-    .tab-explain-inner { background:rgba(18, 25, 44, 0.88); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:10px; padding:9px 14px; font-size:12.5px; color:#cbd5e1; line-height:1.45; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
-    .tab-explain-inner strong { color:var(--accent); }
+    .tab-explain { position:relative; height:0; overflow:visible; max-width:1440px; margin:0 auto; }
+    .tab-explain-inner { display:none; position:fixed; z-index:90; max-width:390px; pointer-events:none; background:rgba(15, 23, 42, 0.97); border:1px solid rgba(56, 189, 248, 0.45); border-left:3px solid var(--accent); border-radius:10px; padding:10px 14px; font-size:12.5px; color:#e2e8f0; line-height:1.45; box-shadow:0 12px 30px rgba(2, 6, 23, 0.72); }
+    .tab-explain-inner.open { display:block; animation:cardEnter .14s ease-out; }
+    .tab-explain-inner strong { color:var(--accent); display:block; margin-bottom:3px; }
     .tab-panel { display:none; }
     .tab-panel.active { display:grid; grid-template-columns: 410px 1fr; gap:16px; padding:14px 24px 28px 24px; max-width:1440px; width:100%; margin:0 auto; animation:cardEnter .24s ease-out; }
     .tab-panel.active > *, #jobsLeftCol, #jobsRightCol, #fresherLeftCol, #fresherRightCol { min-width:0; max-width:100%; }
@@ -970,21 +971,41 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       }
     };
 
-    function renderTabExplanation(tab) {
+    function showTabTooltip(tab, anchorEl) {
       const box = document.getElementById('tabExplainBanner');
-      if (!box) return;
+      if (!box || !anchorEl) return;
       const info = TAB_EXPLANATIONS[tab] || TAB_EXPLANATIONS.agent;
-      box.innerHTML = `<div><strong>${info.name}:</strong> ${info.text}</div><span class="badge">Hover any tab for details</span>`;
+      box.innerHTML = `<strong>${info.name}</strong><div>${info.text}</div>`;
+      const r = anchorEl.getBoundingClientRect();
+      const left = Math.max(12, Math.min(r.left, window.innerWidth - 404));
+      box.style.left = left + 'px';
+      box.style.top = (r.bottom + 8) + 'px';
+      box.classList.add('open');
     }
 
+    function hideTabTooltip() {
+      const box = document.getElementById('tabExplainBanner');
+      if (box) box.classList.remove('open');
+    }
+
+    [['tabBtnAgent', 'agent'], ['tabBtnJobs', 'jobs'], ['tabBtnFresher', 'fresher']].forEach(([id, tabKey]) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener('mouseenter', () => showTabTooltip(tabKey, el));
+      el.addEventListener('focus', () => showTabTooltip(tabKey, el));
+      el.addEventListener('mouseleave', hideTabTooltip);
+      el.addEventListener('blur', hideTabTooltip);
+    });
+    window.addEventListener('scroll', hideTabTooltip, { passive: true });
+
     function switchTab(tab) {
+      hideTabTooltip();
       document.getElementById('tabBtnAgent').classList.toggle('active', tab === 'agent');
       document.getElementById('tabBtnJobs').classList.toggle('active', tab === 'jobs');
       document.getElementById('tabBtnFresher').classList.toggle('active', tab === 'fresher');
       document.getElementById('panelAgent').classList.toggle('active', tab === 'agent');
       document.getElementById('panelJobs').classList.toggle('active', tab === 'jobs');
       document.getElementById('panelFresher').classList.toggle('active', tab === 'fresher');
-      renderTabExplanation(tab);
       if (tab === 'jobs') {
         loadJobProfile();
         loadJobTracker();
@@ -995,7 +1016,6 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         switchFresherSection(activeFresherSec);
       }
     }
-    renderTabExplanation('agent');
 
     let activeFresherSec = window.innerWidth <= 900 ? 'setup' : 'all';
     function switchFresherSection(sec) {
