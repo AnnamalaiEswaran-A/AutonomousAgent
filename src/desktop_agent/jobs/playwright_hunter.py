@@ -1778,6 +1778,7 @@ Return STRICT JSON ONLY:
         remaining_limit: int,
         attempted_keys: set[str],
         deadline: float,
+        is_external: bool = False,
     ) -> tuple[int, bool]:
         """Send up to `remaining_limit` Connect invitations from the currently open LinkedIn page."""
         sent_now = 0
@@ -1876,7 +1877,7 @@ Return STRICT JSON ONLY:
                     break
 
                 sent_this, weekly_hit = self._send_referral_connect_modal(
-                    page, role_cat, company_name, job_title, person_name, prof_url
+                    page, role_cat, company_name, job_title, person_name, prof_url, is_external=is_external
                 )
                 if weekly_hit:
                     return sent_now, True
@@ -1894,7 +1895,7 @@ Return STRICT JSON ONLY:
         # Fallback: when cards show Follow/Message instead of inline Connect, open /in/ profile & use Connect or More -> Connect
         if sent_now < remaining_limit and not self.stop_event.is_set() and time.monotonic() <= deadline:
             sent_prof, weekly_hit = self._invite_referrals_via_profiles(
-                page, role_cat, company_name, job_title, remaining_limit - sent_now, attempted_keys, deadline
+                page, role_cat, company_name, job_title, remaining_limit - sent_now, attempted_keys, deadline, is_external=is_external
             )
             sent_now += sent_prof
             if weekly_hit:
@@ -1909,6 +1910,7 @@ Return STRICT JSON ONLY:
         job_title: str,
         person_name: str,
         prof_url: str,
+        is_external: bool = False,
     ) -> tuple[bool, bool]:
         """Handle LinkedIn's Connect dialog (including <a> Add a note and contenteditable textbox) for referrals."""
         modal = page.locator("dialog:visible, div[role='dialog']:visible").first
@@ -1933,13 +1935,25 @@ Return STRICT JSON ONLY:
         if note_btn.count() > 0 and note_btn.is_visible() and note_btn.is_enabled():
             note_btn.click(timeout=3000)
             page.wait_for_timeout(400)
-            msg = self.profile.referral_message_template.format(
-                name=person_name.split()[0],
-                company=company_name,
-                job_title=job_title,
-                experience=self.profile.experience_years,
-                keywords=self.profile.keywords,
-            )[:295]
+            raw_tpl = (
+                getattr(self.profile, "external_referral_message_template", "")
+                if is_external
+                else self.profile.referral_message_template
+            ) or self.profile.referral_message_template
+            fmt_ctx = {
+                "name": person_name.split()[0] if person_name.split() else "there",
+                "company": company_name,
+                "job_title": job_title,
+                "experience": self.profile.experience_years,
+                "keywords": self.profile.keywords,
+            }
+            try:
+                msg = raw_tpl.format(**fmt_ctx)[:295]
+            except Exception:
+                msg = (
+                    f"Hi {fmt_ctx['name']}, I noticed the {job_title} opening at {company_name} "
+                    f"and have {fmt_ctx['experience']} yrs in {fmt_ctx['keywords']}. Would appreciate a referral!"
+                )[:295]
             textarea = modal.locator(
                 "textarea, textarea[name='message'], #custom-message, [role='textbox'][contenteditable='true'], [contenteditable='true']"
             ).first
@@ -2066,6 +2080,7 @@ Return STRICT JSON ONLY:
         remaining_limit: int,
         attempted_keys: set[str],
         deadline: float,
+        is_external: bool = False,
     ) -> tuple[int, bool]:
         """Open /in/ profile tabs for Follow/Message cards and invite via Connect or More -> Connect."""
         raw_profiles = self.extract_company_people_profiles(page)
@@ -2104,7 +2119,7 @@ Return STRICT JSON ONLY:
                         continue
                     self._human_pause(prof_page, 700, 1100)
                     sent_this, weekly_hit = self._send_referral_connect_modal(
-                        prof_page, role_cat, company_name, job_title, cand["name"], cand["href"]
+                        prof_page, role_cat, company_name, job_title, cand["name"], cand["href"], is_external=is_external
                     )
                     if sent_this:
                         sent_now += 1
@@ -2210,8 +2225,16 @@ Return STRICT JSON ONLY:
         except Exception:
             return False
 
-    def _send_linkedin_referrals(self, page: Page, company_url: str, company_name: str, job_title: str) -> int:
-        if not self.profile.enable_referrals or not company_name or company_name == "Unknown Company" or self.stop_event.is_set():
+    def _send_linkedin_referrals(
+        self,
+        page: Page,
+        company_url: str,
+        company_name: str,
+        job_title: str,
+        is_external: bool = False,
+    ) -> int:
+        enabled = getattr(self.profile, "refer_external_jobs", True) if is_external else self.profile.enable_referrals
+        if not enabled or not company_name or company_name == "Unknown Company" or self.stop_event.is_set():
             return 0
         if self._is_current_company(company_name, company_url):
             self._log(f"Skipped referrals for current company: {company_name}")
@@ -2263,7 +2286,7 @@ Return STRICT JSON ONLY:
                 continue
 
             sent_now, weekly_hit = self._invite_from_current_page(
-                page, role_cat, company_name, job_title, limit - sent_count, attempted_keys, deadline
+                page, role_cat, company_name, job_title, limit - sent_count, attempted_keys, deadline, is_external=is_external
             )
             sent_count += sent_now
             if weekly_hit:
@@ -2284,19 +2307,71 @@ Return STRICT JSON ONLY:
                 except Exception:
                     pass
                 sent_now, _weekly_hit = self._invite_from_current_page(
-                    page, "Company Employee", company_name, job_title, limit - sent_count, attempted_keys, deadline
+                    page, "Company Employee", company_name, job_title, limit - sent_count, attempted_keys, deadline, is_external=is_external
                 )
                 sent_count += sent_now
                 if sent_count < limit and not self.stop_event.is_set() and time.monotonic() <= deadline:
                     if self._open_company_employees_list(page, people_comp, allow_home_fallback=False):
                         sent_more, _ = self._invite_from_current_page(
-                            page, "Company Employee", company_name, job_title, limit - sent_count, attempted_keys, deadline
+                            page, "Company Employee", company_name, job_title, limit - sent_count, attempted_keys, deadline, is_external=is_external
                         )
                         sent_count += sent_more
             except Exception:
                 pass
 
         return sent_count
+
+    def _handle_external_job(
+        self,
+        page: Page,
+        *,
+        platform: str,
+        company: str,
+        job_title: str,
+        job_url: str,
+        comp_href: str,
+        match_score: int,
+        match_reason: str,
+        hr_email: str,
+    ) -> int:
+        """Save an external-apply job link to the user's tracker and send aligned LinkedIn referral requests."""
+        if not getattr(self.profile, "refer_external_jobs", True):
+            self._log(f"Skipped {platform} external-site job (external referrals disabled): {job_title} at {company}")
+            return 0
+        if self._is_current_company(company, comp_href):
+            self._log(f"Skipped current company external job: {job_title} at {company}")
+            return 0
+
+        self.tracker.record_application(
+            platform=platform,
+            company=company,
+            job_title=job_title,
+            job_url=job_url,
+            status="external_referral",
+            notes=f"External site apply — {match_reason}"[:220],
+            hr_email=hr_email,
+            match_score=match_score,
+            user_id=self.user_id,
+        )
+        self._log(
+            f"Saved external {platform} job link ({job_title} at {company}) — sending referral requests...",
+            event_type="job_tracked",
+        )
+        if not company or company == "Unknown Company":
+            return 0
+
+        sent = 0
+        ref_page = page.context.new_page()
+        try:
+            if platform == "naukri" and not self._ensure_linkedin_login(ref_page):
+                return 0
+            sent = self._send_linkedin_referrals(ref_page, comp_href, company, job_title, is_external=True)
+        finally:
+            try:
+                ref_page.close()
+            except Exception:
+                pass
+        return sent
 
     def _hunt_linkedin(self, page: Page, applied_so_far: int) -> int:
         if not self._ensure_linkedin_login(page):
@@ -2435,7 +2510,9 @@ Return STRICT JSON ONLY:
                         self._log(f"Skipped current company job: {job_title} at {company}")
                         continue
 
-                    if self.tracker.has_applied(company=company, job_title=job_title, job_url=job_url, user_id=self.user_id):
+                    if self.tracker.has_applied(
+                        company=company, job_title=job_title, job_url=job_url, user_id=self.user_id, include_external=True
+                    ):
                         self._log(f"Skipped already applied: {job_title} at {company}")
                         continue
 
@@ -2690,7 +2767,9 @@ Return STRICT JSON ONLY:
                         )
                         self._log(f"Extracted HR email for {company}: {hr_email}", event_type="job_tracked")
 
-                    if self.tracker.has_applied(company=company, job_title=job_title, job_url=job_url, user_id=self.user_id):
+                    if self.tracker.has_applied(
+                        company=company, job_title=job_title, job_url=job_url, user_id=self.user_id, include_external=True
+                    ):
                         self._log(f"Skipped already applied: {job_title} at {company}")
                         continue
 
@@ -2719,7 +2798,17 @@ Return STRICT JSON ONLY:
                         pass
                     easy_btn = page.locator(easy_sel).first
                     if easy_btn.count() == 0:
-                        self._log(f"Skipped (no Easy Apply button): {job_title} at {company}")
+                        self._handle_external_job(
+                            page,
+                            platform="linkedin",
+                            company=company,
+                            job_title=job_title,
+                            job_url=job_url,
+                            comp_href=comp_href,
+                            match_score=match_score,
+                            match_reason=match_reason,
+                            hr_email=hr_email,
+                        )
                         if "/jobs/view/" in (page.url or ""):
                             page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
                             self._human_pause(page, 1200, 1800)
@@ -3211,7 +3300,9 @@ Return ONLY JSON:
             if self._is_current_company(company):
                 self._log(f"Skipped current company Naukri job: {job_title} at {company}")
                 continue
-            if self.tracker.has_applied(company=company, job_title=job_title, job_url=href, user_id=self.user_id):
+            if self.tracker.has_applied(
+                company=company, job_title=job_title, job_url=href, user_id=self.user_id, include_external=True
+            ):
                 continue
 
             job_page = page.context.new_page()
@@ -3275,14 +3366,34 @@ Return ONLY JSON:
 
                 if apply_btn.count() == 0 or not apply_btn.is_visible():
                     if ext_btn.count() > 0 and ext_btn.is_visible():
-                        self._log(f"Skipped Naukri external site job: {job_title} at {company}")
+                        self._handle_external_job(
+                            page,
+                            platform="naukri",
+                            company=company,
+                            job_title=job_title,
+                            job_url=href,
+                            comp_href="",
+                            match_score=match_score,
+                            match_reason=match_reason,
+                            hr_email=hr_email,
+                        )
                     continue
 
                 btn_label = (apply_btn.inner_text() or "").lower()
                 if "already applied" in btn_label:
                     continue
                 if "company site" in btn_label:
-                    self._log(f"Skipped Naukri external site job: {job_title} at {company}")
+                    self._handle_external_job(
+                        page,
+                        platform="naukri",
+                        company=company,
+                        job_title=job_title,
+                        job_url=href,
+                        comp_href="",
+                        match_score=match_score,
+                        match_reason=match_reason,
+                        hr_email=hr_email,
+                    )
                     continue
 
                 pages_before = len(page.context.pages)
@@ -3303,17 +3414,37 @@ Return ONLY JSON:
                     except Exception:
                         pass
                     if "naukri.com" not in (new_tab.url or "").lower():
-                        self._log(f"Skipped Naukri external redirect tab: {job_title} at {company}")
                         try:
                             new_tab.close()
                         except Exception:
                             pass
+                        self._handle_external_job(
+                            page,
+                            platform="naukri",
+                            company=company,
+                            job_title=job_title,
+                            job_url=href,
+                            comp_href="",
+                            match_score=match_score,
+                            match_reason=match_reason,
+                            hr_email=hr_email,
+                        )
                         continue
                     job_page = new_tab
 
                 has_drawer = job_page.locator(_NAUKRI_DRAWER_SELECTOR).count() > 0
                 if not has_drawer and "naukri.com" not in (job_page.url or "").lower():
-                    self._log(f"Skipped Naukri external redirect: {job_title} at {company}")
+                    self._handle_external_job(
+                        page,
+                        platform="naukri",
+                        company=company,
+                        job_title=job_title,
+                        job_url=href,
+                        comp_href="",
+                        match_score=match_score,
+                        match_reason=match_reason,
+                        hr_email=hr_email,
+                    )
                     continue
 
                 applied_ok = False

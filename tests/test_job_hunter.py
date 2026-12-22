@@ -1493,7 +1493,7 @@ def test_hunt_linkedin_rejects_stale_split_pane_job_id_and_ai_upsell_heading(tmp
     db = JobTrackerDB(tmp_path / "li_pane.db")
     rec = RunRecorder.create(tmp_path / "runs", "Split pane test")
     hunter = PlaywrightJobHunter(
-        profile=JobProfile(keywords="Software Engineer", experience_years="2", min_match_score=50, enable_referrals=False),
+        profile=JobProfile(keywords="Software Engineer", experience_years="2", min_match_score=50, enable_referrals=False, refer_external_jobs=False),
         tracker=db,
         llm=_ScoreLLM(),
         recorder=rec,
@@ -1612,7 +1612,7 @@ def test_hunt_linkedin_rejects_more_jobs_heading_on_view_page(tmp_path):
             return LLMResponse(text='{"match_score": 88, "reason": "Good fit", "experience_match": true}')
 
     hunter = PlaywrightJobHunter(
-        profile=JobProfile(keywords="Software Engineer", experience_years="2", min_match_score=50, enable_referrals=False),
+        profile=JobProfile(keywords="Software Engineer", experience_years="2", min_match_score=50, enable_referrals=False, refer_external_jobs=False),
         tracker=JobTrackerDB(tmp_path / "more_jobs.db"),
         llm=_ScoreLLM(),
         recorder=RunRecorder.create(tmp_path / "runs", "More jobs heading test"),
@@ -1639,6 +1639,115 @@ def test_hunt_linkedin_rejects_more_jobs_heading_on_view_page(tmp_path):
 
     assert any("Junior Software Engineer at Gini Talent" in m for m in logs)
     assert not any("More jobs" in m for m in logs)
+
+
+def test_external_site_job_saves_link_and_sends_aligned_referral(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    # 1) Default profile enables external referrals with non-"and applied" note template
+    default_prof = JobProfile()
+    assert default_prof.refer_external_jobs is True
+    assert "and applied" not in default_prof.external_referral_message_template.lower()
+    assert "before applying" in default_prof.external_referral_message_template.lower()
+
+    class _ScoreLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text='{"match_score": 86, "reason": "Strong fit", "experience_match": true}')
+
+    db = JobTrackerDB(tmp_path / "ext_ref.db")
+    rec = RunRecorder.create(tmp_path / "runs", "External ref test")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(
+            keywords=".NET, React",
+            experience_years="2",
+            min_match_score=50,
+            referrals_per_company=1,
+            referral_targets=["HR / Recruiter"],
+        ),
+        tracker=db,
+        llm=_ScoreLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_ext",
+        user_id="usr_ext",
+    )
+    hunter._ensure_linkedin_login = lambda _p: True  # type: ignore[method-assign]
+
+    filled_notes = []
+    fake_page = MagicMock()
+    fake_page.url = "https://www.linkedin.com/jobs/view/4509998888/"
+    fake_page.title.return_value = "Backend Engineer | ExternalCorp | LinkedIn"
+    fake_page.screenshot.return_value = b"jpg"
+    fake_page.evaluate.side_effect = [
+        [{"jobId": "4509998888", "componentKey": "job-card-component-ref-4509998888", "title": "Backend Engineer", "company": "ExternalCorp", "href": "https://www.linkedin.com/jobs/view/4509998888/"}],
+        {"title": "Backend Engineer", "company": "ExternalCorp", "compHref": "https://www.linkedin.com/company/externalcorp/", "paneJobId": "4509998888", "pageTitle": "Backend Engineer | ExternalCorp | LinkedIn", "jdText": "Build .NET and React backend services for global customers."},
+    ]
+    fake_page.locator.return_value.first.count.return_value = 0
+
+    ref_page = MagicMock()
+    ref_page.url = "https://www.linkedin.com/company/externalcorp/people/?keywords=HR"
+    fake_page.context.new_page.return_value = ref_page
+
+    conn_btn = MagicMock()
+    conn_btn.is_visible.return_value = True
+    conn_btn.get_attribute.return_value = "Invite Priya Sharma to connect"
+    conn_group = MagicMock()
+    conn_group.count.return_value = 1
+    conn_group.nth.return_value = conn_btn
+
+    modal = MagicMock()
+    modal.inner_text.return_value = "Add a note to your invitation"
+    note_btn = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True), is_enabled=MagicMock(return_value=True))
+    textarea = MagicMock(count=MagicMock(return_value=1))
+    textarea.fill.side_effect = lambda val, **_kw: filled_notes.append(val)
+    send_btn = MagicMock(count=MagicMock(return_value=1), is_enabled=MagicMock(return_value=True))
+    modal.locator.side_effect = lambda sel: MagicMock(
+        first=note_btn if "Add a note" in sel else (textarea if "textarea" in sel else send_btn),
+        count=MagicMock(return_value=0),
+    )
+
+    def _ref_loc(sel):
+        if "Invite " in sel:
+            return conn_group
+        m = MagicMock()
+        m.count.return_value = 0
+        if "dialog:visible" in sel:
+            m.first = modal
+        return m
+
+    ref_page.locator.side_effect = _ref_loc
+
+    hunter._hunt_linkedin(fake_page, 0)
+
+    apps = db.list_applications(user_id="usr_ext")
+    assert len(apps) == 1
+    assert apps[0]["status"] == "external_referral"
+    assert apps[0]["job_url"] == "https://www.linkedin.com/jobs/view/4509998888/"
+    assert apps[0]["company"] == "ExternalCorp"
+    assert apps[0]["referral_count"] == 1
+    assert len(filled_notes) == 1
+    assert "before applying" in filled_notes[0].lower()
+    assert "and applied" not in filled_notes[0].lower()
+    assert db.has_applied(job_url="https://www.linkedin.com/jobs/view/4509998888/", user_id="usr_ext", include_external=True) is True
+    assert db.get_summary_stats(user_id="usr_ext")["total_applied"] == 0
+
+    # 2) When refer_external_jobs=False, external job is skipped without saving or referring
+    hunter.profile.refer_external_jobs = False
+    db2 = JobTrackerDB(tmp_path / "ext_off.db")
+    hunter.tracker = db2
+    fake_page.evaluate.side_effect = [
+        [{"jobId": "4507776666", "componentKey": "job-card-component-ref-4507776666", "title": "Platform Engineer", "company": "SkipCorp", "href": "https://www.linkedin.com/jobs/view/4507776666/"}],
+        {"title": "Platform Engineer", "company": "SkipCorp", "compHref": "https://www.linkedin.com/company/skipcorp/", "paneJobId": "4507776666", "pageTitle": "Platform Engineer | SkipCorp | LinkedIn", "jdText": "Build .NET and React platform services."},
+    ]
+    hunter._hunt_linkedin(fake_page, 0)
+    assert db2.list_applications(user_id="usr_ext") == []
+
 
 
 

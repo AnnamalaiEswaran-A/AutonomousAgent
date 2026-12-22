@@ -367,20 +367,49 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           <span>2C. Referral Outreach Settings</span>
           <span class="badge">Referrals</span>
         </h3>
-        <p class="card-sub">Automatically send personalized referral notes to employees at companies you apply to.</p>
-        <div class="chk-row">
-          <label><input id="refEnabled" type="checkbox" checked /> Auto-send Referrals</label>
-          <label><input id="refHr" type="checkbox" checked /> HR / Recruiter</label>
-          <label><input id="refManagerLead" type="checkbox" checked /> Managers / Lead</label>
-          <label><input id="refFounder" type="checkbox" checked /> Founder / CEO</label>
-          <label><input id="refRole" type="checkbox" checked /> Same Role Employee</label>
+        <p class="card-sub">Automatically send personalized referral notes on LinkedIn to employees at target companies.</p>
+
+        <div style="background:#090f1e;border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:12px;">
+          <strong style="display:block;font-size:12px;color:var(--accent);margin-bottom:8px;">1. When to Send Referrals</strong>
+          <div style="display:flex;flex-direction:column;gap:8px;font-size:13px;">
+            <label style="display:flex;align-items:flex-start;gap:8px;margin:0;cursor:pointer;">
+              <input id="refEnabled" type="checkbox" checked style="width:auto;margin:2px 0 0 0;" />
+              <span><strong>Direct Applications</strong> <span style="color:var(--muted);">(after LinkedIn Easy Apply or Naukri submit)</span></span>
+            </label>
+            <label style="display:flex;align-items:flex-start;gap:8px;margin:0;cursor:pointer;">
+              <input id="refExternal" type="checkbox" checked style="width:auto;margin:2px 0 0 0;" />
+              <span><strong>External-Site Redirects</strong> <span style="color:var(--muted);">(save job link &amp; ask for referral before applying externally)</span></span>
+            </label>
+          </div>
         </div>
-        <label>Extra Referral Search Keywords (comma-separated, optional)</label>
-        <input id="refKeywords" type="text" placeholder="e.g. Engineering Manager, Tech Lead, Director" />
-        <label>Max Referral Requests / Company</label>
-        <input id="refPerCompany" type="number" />
-        <label>Referral Note Template</label>
-        <textarea id="refTemplate" rows="3"></textarea>
+
+        <div style="background:#090f1e;border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:12px;">
+          <strong style="display:block;font-size:12px;color:var(--accent);margin-bottom:6px;">2. Who to Contact (Priority Order)</strong>
+          <div class="chk-row" style="margin:0 0 10px 0;">
+            <label><input id="refHr" type="checkbox" checked /> HR / Recruiter</label>
+            <label><input id="refManagerLead" type="checkbox" checked /> Managers / Lead</label>
+            <label><input id="refFounder" type="checkbox" checked /> Founder / CEO</label>
+            <label><input id="refRole" type="checkbox" checked /> Same Role Employee</label>
+          </div>
+          <div class="field-grid">
+            <div>
+              <label>Max Requests / Company</label>
+              <input id="refPerCompany" type="number" style="margin-bottom:0;" />
+            </div>
+            <div>
+              <label>Extra Search Keywords (optional)</label>
+              <input id="refKeywords" type="text" placeholder="e.g. Engineering Manager, Tech Lead" style="margin-bottom:0;" />
+            </div>
+          </div>
+        </div>
+
+        <div style="background:#090f1e;border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:12px;">
+          <strong style="display:block;font-size:12px;color:var(--accent);margin-bottom:8px;">3. Referral Message Templates</strong>
+          <label>Direct-Apply Referral Note</label>
+          <textarea id="refTemplate" rows="3"></textarea>
+          <label>External-Site Referral Note (Before Applying)</label>
+          <textarea id="refExternalTemplate" rows="3" style="margin-bottom:0;"></textarea>
+        </div>
         <div class="step-next-row" style="flex-wrap:wrap;">
           <button class="secondary" onclick="saveJobProfile()">Save Profile</button>
           <button onclick="saveJobProfile().then(()=>switchJobSection('live'))">Save &amp; Go to Run →</button>
@@ -1292,6 +1321,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       document.getElementById('platLinkedin').checked = plats.includes('linkedin');
       document.getElementById('platNaukri').checked = plats.includes('naukri');
       document.getElementById('refEnabled').checked = !!p.enable_referrals;
+      document.getElementById('refExternal').checked = p.refer_external_jobs !== false;
       const targets = p.referral_targets || [];
       document.getElementById('refHr').checked = targets.includes('HR / Recruiter');
       document.getElementById('refManagerLead').checked = targets.includes('Managers / Lead');
@@ -1300,6 +1330,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
       document.getElementById('refKeywords').value = p.referral_keywords || '';
       document.getElementById('refPerCompany').value = p.referrals_per_company || 4;
       document.getElementById('refTemplate').value = p.referral_message_template || '';
+      document.getElementById('refExternalTemplate').value = p.external_referral_message_template || '';
     }
 
     function collectJobProfile() {
@@ -1328,10 +1359,12 @@ _DESKTOP_HTML = """<!DOCTYPE html>
         poll_interval_minutes: parseInt(document.getElementById('jobInterval').value || '15', 10),
         platforms,
         enable_referrals: document.getElementById('refEnabled').checked,
+        refer_external_jobs: document.getElementById('refExternal').checked,
         referral_targets,
         referral_keywords: document.getElementById('refKeywords').value.trim(),
         referrals_per_company: parseInt(document.getElementById('refPerCompany').value || '4', 10),
-        referral_message_template: document.getElementById('refTemplate').value
+        referral_message_template: document.getElementById('refTemplate').value,
+        external_referral_message_template: document.getElementById('refExternalTemplate').value
       };
     }
 

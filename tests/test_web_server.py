@@ -370,6 +370,12 @@ def test_admin_panel_access_control_and_overview(tmp_path, monkeypatch):
     assert "showTabTooltip" in dash_html
     assert "hideTabTooltip" in dash_html
     assert "Hover any tab for details" not in dash_html
+    assert 'id="refExternal"' in dash_html
+    assert 'id="refExternalTemplate"' in dash_html
+    prof_defaults = admin_client.get("/api/jobs/profile").json()
+    assert prof_defaults["refer_external_jobs"] is True
+    assert "before applying" in prof_defaults["external_referral_message_template"].lower()
+
 
 
 

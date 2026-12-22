@@ -59,6 +59,7 @@ class JobProfile(BaseModel):
     min_match_score: int = 50
     poll_interval_minutes: int = 15
     enable_referrals: bool = True
+    refer_external_jobs: bool = True
     referrals_per_company: int = 4
     auto_fill_all: bool = True
     extra_facts: str = ""
@@ -70,6 +71,10 @@ class JobProfile(BaseModel):
         "Hi {name}, I noticed the {job_title} opening at {company} and applied. "
         "I have {experience} years of experience in {keywords}. "
         "Would greatly appreciate a referral or quick chat if my profile fits!"
+    )
+    external_referral_message_template: str = (
+        "Hi {name}, I noticed the {job_title} opening at {company} and found my {experience} yrs experience "
+        "in {keywords} closely aligned. Before applying on your external portal, I'd love to request a referral or quick chat!"
     )
 
     @classmethod
@@ -348,23 +353,32 @@ class JobTrackerDB:
         if uid == "default":
             profile.save()
 
-    def has_applied(self, company: str = "", job_title: str = "", job_url: str = "", user_id: str = "default") -> bool:
+    def has_applied(
+        self,
+        company: str = "",
+        job_title: str = "",
+        job_url: str = "",
+        user_id: str = "default",
+        include_external: bool = False,
+    ) -> bool:
         company_clean = company.strip().lower()
         title_clean = job_title.strip().lower()
         url_clean = job_url.strip().lower()
         uid = (user_id or "default").strip() or "default"
+        statuses = ("applied", "external_referral") if include_external else ("applied",)
+        placeholders = ", ".join("?" for _ in statuses)
         with self._lock, self._connect() as conn:
             if url_clean:
                 row = conn.execute(
-                    "SELECT id FROM applications WHERE user_id = ? AND LOWER(job_url) = ? AND status = 'applied' LIMIT 1",
-                    (uid, url_clean),
+                    f"SELECT id FROM applications WHERE user_id = ? AND LOWER(job_url) = ? AND status IN ({placeholders}) LIMIT 1",
+                    (uid, url_clean, *statuses),
                 ).fetchone()
                 if row:
                     return True
             if company_clean and title_clean:
                 row = conn.execute(
-                    "SELECT id FROM applications WHERE user_id = ? AND LOWER(company) = ? AND LOWER(job_title) = ? AND status = 'applied' LIMIT 1",
-                    (uid, company_clean, title_clean),
+                    f"SELECT id FROM applications WHERE user_id = ? AND LOWER(company) = ? AND LOWER(job_title) = ? AND status IN ({placeholders}) LIMIT 1",
+                    (uid, company_clean, title_clean, *statuses),
                 ).fetchone()
                 if row:
                     return True
