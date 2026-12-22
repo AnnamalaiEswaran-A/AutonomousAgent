@@ -920,3 +920,187 @@ class JobTrackerDB:
                 ]
             )
         return buf.getvalue()
+
+    def get_admin_overview(
+        self,
+        user_id: Optional[str] = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Return cross-user activity, profiles, and latest tracked rows for the Admin Panel (no secrets)."""
+        filter_uid = (user_id or "").strip() or None
+        cap = max(1, min(int(limit or 200), 1000))
+
+        with self._lock, self._connect() as conn:
+            user_rows = [
+                {
+                    "id": str(r["id"]),
+                    "email": str(r["email"]),
+                    "name": str(r["name"]),
+                    "created_at": str(r["created_at"]),
+                }
+                for r in conn.execute(
+                    "SELECT id, email, name, created_at FROM users ORDER BY created_at ASC"
+                ).fetchall()
+            ]
+            known_ids = {u["id"] for u in user_rows}
+            # Include local 'default' workspace if it has any persisted data
+            default_has_data = any(
+                conn.execute(f'SELECT 1 FROM "{t}" WHERE user_id = ? LIMIT 1', ("default",)).fetchone()
+                for t in (
+                    "applications",
+                    "referrals",
+                    "hr_contacts",
+                    "funded_companies",
+                    "fresher_outreach_logs",
+                    "user_profiles",
+                    "fresher_configs",
+                )
+            )
+            if default_has_data and "default" not in known_ids:
+                user_rows.append(
+                    {"id": "default", "email": "local@workspace", "name": "Local Default", "created_at": ""}
+                )
+
+            user_lookup = {u["id"]: u for u in user_rows}
+            profiles_by_uid: dict[str, tuple[dict[str, Any], str]] = {}
+            for r in conn.execute("SELECT user_id, profile_json, updated_at FROM user_profiles").fetchall():
+                try:
+                    raw = json.loads(r["profile_json"] or "{}")
+                except Exception:
+                    raw = {}
+                resume_txt = str(raw.pop("resume_text", "") or "")
+                raw["resume_chars"] = len(resume_txt)
+                raw["has_resume"] = bool(resume_txt.strip() or (raw.get("resume_path") or "").strip())
+                profiles_by_uid[str(r["user_id"])] = (raw, str(r["updated_at"] or ""))
+
+            fresher_by_uid: dict[str, tuple[dict[str, Any], str]] = {}
+            for r in conn.execute("SELECT user_id, config_json, updated_at FROM fresher_configs").fetchall():
+                try:
+                    raw = json.loads(r["config_json"] or "{}")
+                except Exception:
+                    raw = {}
+                fresher_by_uid[str(r["user_id"])] = (raw, str(r["updated_at"] or ""))
+
+            enriched_users: list[dict[str, Any]] = []
+            for u in user_rows:
+                uid = u["id"]
+                events: list[tuple[str, str, str]] = []
+                if u["created_at"]:
+                    events.append(("account_created", u["created_at"], f"Registered ({u['email']})"))
+
+                checks = [
+                    ("sessions", "created_at", "'Signed in'"),
+                    ("user_profiles", "updated_at", "'Updated job profile'"),
+                    ("fresher_configs", "updated_at", "'Updated Startup Outreach config'"),
+                    ("applications", "created_at", "platform || ' apply: ' || job_title || ' @ ' || company"),
+                    ("referrals", "created_at", "'Referral sent: ' || person_name || ' @ ' || company"),
+                    ("hr_contacts", "created_at", "'HR email: ' || hr_email || ' @ ' || company"),
+                    ("funded_companies", "created_at", "'Startup queued: ' || company_name"),
+                    ("fresher_outreach_logs", "created_at", "'Startup invite: ' || person_name || ' @ ' || company_name"),
+                ]
+                for tbl, col, detail_sql in checks:
+                    row = conn.execute(
+                        f'SELECT "{col}" AS ts, ({detail_sql}) AS detail FROM "{tbl}" WHERE user_id = ? ORDER BY "{col}" DESC LIMIT 1',
+                        (uid,),
+                    ).fetchone()
+                    if row and row["ts"]:
+                        events.append((tbl, str(row["ts"]), str(row["detail"] or "")))
+                events.sort(key=lambda x: x[1], reverse=True)
+                last_source, last_ts, last_detail = events[0] if events else ("", "", "")
+
+                app_cnt = conn.execute("SELECT COUNT(*) FROM applications WHERE user_id = ?", (uid,)).fetchone()[0]
+                li_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM applications WHERE user_id = ? AND platform = 'linkedin'", (uid,)
+                ).fetchone()[0]
+                nk_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM applications WHERE user_id = ? AND platform = 'naukri'", (uid,)
+                ).fetchone()[0]
+                ref_cnt = conn.execute("SELECT COUNT(*) FROM referrals WHERE user_id = ?", (uid,)).fetchone()[0]
+                hr_cnt = conn.execute("SELECT COUNT(*) FROM hr_contacts WHERE user_id = ?", (uid,)).fetchone()[0]
+                fc_cnt = conn.execute("SELECT COUNT(*) FROM funded_companies WHERE user_id = ?", (uid,)).fetchone()[0]
+                fo_cnt = conn.execute("SELECT COUNT(*) FROM fresher_outreach_logs WHERE user_id = ?", (uid,)).fetchone()[0]
+                sess_cnt = conn.execute("SELECT COUNT(*) FROM sessions WHERE user_id = ?", (uid,)).fetchone()[0]
+
+                prof_data, prof_updated = profiles_by_uid.get(uid, ({}, ""))
+                fc_data, fc_updated = fresher_by_uid.get(uid, ({}, ""))
+                enriched_users.append(
+                    {
+                        **u,
+                        "last_active_at": last_ts,
+                        "last_source": last_source,
+                        "last_detail": last_detail,
+                        "profile": prof_data,
+                        "profile_updated_at": prof_updated,
+                        "fresher_config": fc_data,
+                        "fresher_updated_at": fc_updated,
+                        "counts": {
+                            "applications": int(app_cnt),
+                            "linkedin_applied": int(li_cnt),
+                            "naukri_applied": int(nk_cnt),
+                            "referrals": int(ref_cnt),
+                            "hr_contacts": int(hr_cnt),
+                            "funded_companies": int(fc_cnt),
+                            "fresher_outreach_logs": int(fo_cnt),
+                            "sessions": int(sess_cnt),
+                        },
+                    }
+                )
+            enriched_users.sort(key=lambda item: item["last_active_at"] or "", reverse=True)
+
+            totals = {
+                "users": len(user_rows),
+                "applications": int(conn.execute("SELECT COUNT(*) FROM applications").fetchone()[0]),
+                "referrals": int(conn.execute("SELECT COUNT(*) FROM referrals").fetchone()[0]),
+                "hr_contacts": int(conn.execute("SELECT COUNT(*) FROM hr_contacts").fetchone()[0]),
+                "funded_companies": int(conn.execute("SELECT COUNT(*) FROM funded_companies").fetchone()[0]),
+                "fresher_outreach_logs": int(conn.execute("SELECT COUNT(*) FROM fresher_outreach_logs").fetchone()[0]),
+                "sessions": int(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]),
+            }
+
+            def _fetch_rows(table: str) -> list[dict[str, Any]]:
+                if filter_uid:
+                    q = f'SELECT * FROM "{table}" WHERE user_id = ? ORDER BY id DESC LIMIT ?'
+                    raw_rows = conn.execute(q, (filter_uid, cap)).fetchall()
+                else:
+                    q = f'SELECT * FROM "{table}" ORDER BY id DESC LIMIT ?'
+                    raw_rows = conn.execute(q, (cap,)).fetchall()
+                out_list: list[dict[str, Any]] = []
+                for rr in raw_rows:
+                    d = dict(rr)
+                    u_info = user_lookup.get(str(d.get("user_id") or ""), {})
+                    d["user_name"] = u_info.get("name") or str(d.get("user_id") or "")
+                    d["user_email"] = u_info.get("email") or ""
+                    out_list.append(d)
+                return out_list
+
+            return {
+                "totals": totals,
+                "users": enriched_users,
+                "applications": _fetch_rows("applications"),
+                "referrals": _fetch_rows("referrals"),
+                "hr_contacts": _fetch_rows("hr_contacts"),
+                "funded_companies": _fetch_rows("funded_companies"),
+                "fresher_outreach_logs": _fetch_rows("fresher_outreach_logs"),
+            }
+
+    def export_admin_csv(self, table: str, user_id: Optional[str] = None) -> str:
+        """Export one of the main admin tables as CSV."""
+        allowed = {
+            "applications",
+            "referrals",
+            "hr_contacts",
+            "funded_companies",
+            "fresher_outreach_logs",
+        }
+        tbl = table if table in allowed else "applications"
+        overview = self.get_admin_overview(user_id=user_id, limit=1000)
+        rows = overview.get(tbl, [])
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        if not rows:
+            return ""
+        cols = list(rows[0].keys())
+        writer.writerow(cols)
+        for r in rows:
+            writer.writerow([r.get(c, "") for c in cols])
+        return buf.getvalue()

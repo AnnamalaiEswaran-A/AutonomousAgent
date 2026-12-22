@@ -274,3 +274,96 @@ def test_job_hunter_live_frame_and_browser_lock_guards(tmp_path, monkeypatch):
     assert "submitDoneVerification" in mob_html
     assert "Done Verification & Resume" in br_resp.text
 
+
+def test_admin_panel_access_control_and_overview(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MULTI_USER_REQUIRED", "true")
+    monkeypatch.setenv("ADMIN_EMAILS", "owner@example.com")
+
+    cfg = AppConfig()
+    cfg.logging.runs_dir = str(tmp_path / "runs")
+    app = create_app(cfg)
+    tracker = app.state.dashboard.job_tracker
+
+    anon = TestClient(app)
+    assert anon.get("/admin", follow_redirects=False).status_code == 302
+
+    non_admin = TestClient(app)
+    reg_u = non_admin.post(
+        "/api/auth/register",
+        json={"email": "worker@example.com", "password": "password123", "name": "Worker One"},
+    )
+    assert reg_u.status_code == 200
+    worker_id = reg_u.json()["user"]["id"]
+    assert non_admin.get("/api/auth/me").json()["is_admin"] is False
+    assert non_admin.get("/admin").status_code == 403
+    assert non_admin.get("/api/admin/overview").status_code == 403
+    assert non_admin.get("/api/admin/export.csv").status_code == 403
+
+    tracker.record_application(
+        platform="linkedin",
+        company="Acme Corp",
+        job_title=".NET Engineer",
+        job_url="https://www.linkedin.com/jobs/view/999111/",
+        match_score=88,
+        hr_email="hr@acme.com",
+        user_id=worker_id,
+    )
+    tracker.record_hr_contact(
+        company="Acme Corp",
+        hr_email="hr@acme.com",
+        job_title=".NET Engineer",
+        job_url="https://www.linkedin.com/jobs/view/999111/",
+        user_id=worker_id,
+    )
+    tracker.record_referral(
+        company="Acme Corp",
+        person_name="Riya Lead",
+        role_category="Managers / Lead",
+        job_title=".NET Engineer",
+        user_id=worker_id,
+    )
+
+    from desktop_agent.logging_utils import RunRecorder
+
+    rec = RunRecorder.create(cfg.logging.runs_dir, "Admin check run", user_id=worker_id)
+    rec.log_event("observation", 1, {"human": "Checked run event"})
+    rec.finish(status="success", summary="Done", steps_taken=1)
+
+    admin_client = TestClient(app)
+    reg_a = admin_client.post(
+        "/api/auth/register",
+        json={"email": "owner@example.com", "password": "adminpass123", "name": "Admin Owner"},
+    )
+    assert reg_a.status_code == 200
+    assert admin_client.get("/api/auth/me").json()["is_admin"] is True
+
+    adm_page = admin_client.get("/admin")
+    assert adm_page.status_code == 200
+    assert "Admin Console" in adm_page.text
+    assert "/api/admin/overview" in adm_page.text
+
+    ov = admin_client.get("/api/admin/overview").json()
+    assert ov["totals"]["users"] == 2
+    assert ov["totals"]["applications"] == 1
+    assert ov["totals"]["referrals"] == 1
+    assert ov["totals"]["hr_contacts"] == 1
+    worker_entry = [u for u in ov["users"] if u["id"] == worker_id][0]
+    assert worker_entry["last_detail"]
+    assert worker_entry["counts"]["applications"] == 1
+    assert "password_hash" not in worker_entry
+    assert len(ov["runs"]) == 1
+
+    filtered = admin_client.get(f"/api/admin/overview?user_id={worker_id}").json()
+    assert len(filtered["applications"]) == 1
+    assert filtered["applications"][0]["company"] == "Acme Corp"
+
+    evs = admin_client.get(f"/api/admin/runs/{rec.run_dir.name}/events")
+    assert evs.status_code == 200
+    assert any("Checked run event" in e.get("human", "") for e in evs.json())
+
+    csv_resp = admin_client.get(f"/api/admin/export.csv?table=applications&user_id={worker_id}")
+    assert csv_resp.status_code == 200
+    assert "Acme Corp" in csv_resp.text
+
+

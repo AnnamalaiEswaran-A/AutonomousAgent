@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import secrets
 import socket
 import threading
@@ -160,6 +161,7 @@ _DESKTOP_HTML = """<!DOCTYPE html>
     <h1>Autonomous Desktop Agent</h1>
     <div class="row" style="flex-wrap:wrap;justify-content:flex-end;">
       <span class="badge" style="background:#0f172a;color:#cbd5e1;">__USER_BADGE__</span>
+      <a href="/admin" style="display:__ADMIN_DISPLAY__;color:#fbbf24;font-size:13px;font-weight:600;text-decoration:none;border:1px solid rgba(251,191,36,0.35);padding:4px 10px;border-radius:999px;">Admin</a>
       <a href="/login" style="color:var(--accent);font-size:13px;text-decoration:none;">__AUTH_LINK_TEXT__</a>
       <button id="logoutBtn" class="secondary" style="display:__LOGOUT_DISPLAY__;padding:5px 10px;font-size:12px;" onclick="logoutUser()">Sign Out</button>
       <a href="/mobile?token=__PAIR_TOKEN__" style="color:var(--accent);font-size:13px;text-decoration:none;margin-right:4px;">Mobile View</a>
@@ -1541,6 +1543,7 @@ _MOBILE_HTML = """<!DOCTYPE html>
   <header>
     <h1>Desktop Agent Remote</h1>
     <div class="row" style="gap:6px;flex:0 0 auto;align-items:center;">
+      <a href="/admin?token=__PAIR_TOKEN__" style="display:__ADMIN_DISPLAY__;color:#fbbf24;font-size:12px;font-weight:600;text-decoration:none;">Admin</a>
       <a href="/?tab=jobs" style="color:var(--accent);font-size:12px;text-decoration:none;">Job Hunter</a>
       <a href="/login" style="color:var(--muted);font-size:12px;text-decoration:none;">Account</a>
       <span id="statusBadge" class="badge">Connecting...</span>
@@ -2014,9 +2017,337 @@ _LOGIN_HTML = """<!DOCTYPE html>
         errEl.style.display = 'block';
         return;
       }
-      const nextTab = window.innerWidth <= 900 ? '/?tab=jobs' : '/';
+      const nextParam = new URLSearchParams(location.search).get('next');
+      const nextTab = (nextParam && nextParam.startsWith('/')) ? nextParam : (window.innerWidth <= 900 ? '/?tab=jobs' : '/');
       location.href = nextTab;
     }
+  </script>
+</body>
+</html>
+"""
+
+
+_ADMIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>Admin Panel — Autonomous Job Agent</title>
+  <style>
+    :root { --bg:#090e1c; --card:#131a2e; --card2:#0e1528; --border:#24304d; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#fbbf24; --danger:#ef4444; }
+    * { box-sizing:border-box; font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); padding-bottom:40px; }
+    header { position:sticky; top:0; z-index:20; background:rgba(15,23,42,0.95); backdrop-filter:blur(8px); border-bottom:1px solid var(--border); padding:10px 14px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+    header h1 { margin:0; font-size:16px; color:var(--warn); display:flex; align-items:center; gap:8px; }
+    .pill { display:inline-block; padding:3px 9px; border-radius:999px; font-size:11px; font-weight:700; background:#1e293b; color:var(--accent); }
+    .pill.ok { background:rgba(34,197,94,0.16); color:#4ade80; }
+    .pill.warn { background:rgba(251,191,36,0.16); color:#fcd34d; }
+    .pill.li { background:rgba(14,165,233,0.16); color:#38bdf8; }
+    .pill.nk { background:rgba(168,85,247,0.18); color:#d8b4fe; }
+    .wrap { max-width:1360px; margin:0 auto; padding:12px 14px; }
+    .toolbar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+    select, input { background:#0b1020; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:9px 11px; font-size:15px; min-height:40px; }
+    button, .btn-link { border:none; border-radius:8px; padding:9px 13px; font-size:13px; font-weight:600; color:#fff; background:#0284c7; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; justify-content:center; min-height:40px; }
+    button.secondary, .btn-link.secondary { background:#334155; color:#e2e8f0; }
+    .kpis { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:8px; margin-bottom:12px; }
+    .kpi { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:10px 12px; }
+    .kpi .num { font-size:20px; font-weight:700; color:var(--accent); }
+    .kpi .lbl { font-size:11px; color:var(--muted); margin-top:2px; }
+    .tabs { display:flex; gap:8px; overflow-x:auto; padding-bottom:6px; margin-bottom:12px; -webkit-overflow-scrolling:touch; }
+    .tab-btn { flex:0 0 auto; background:#131a2e; color:var(--muted); border:1px solid var(--border); border-radius:999px; padding:8px 14px; font-size:13px; font-weight:600; cursor:pointer; }
+    .tab-btn.active { background:#0284c7; color:#fff; border-color:#0284c7; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:10px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:13px; }
+    .card-hd { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:8px; }
+    .muted { color:var(--muted); font-size:12px; }
+    .mini-stats { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:6px; margin:8px 0; }
+    .mini { background:var(--card2); border:1px solid #1e293b; border-radius:8px; padding:6px; text-align:center; }
+    .mini strong { display:block; font-size:14px; color:#f8fafc; }
+    .mini span { font-size:10px; color:var(--muted); }
+    .row-card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:11px 12px; margin-bottom:8px; display:flex; flex-direction:column; gap:5px; }
+    .row-top { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap; }
+    .modal-bg { display:none; position:fixed; inset:0; z-index:50; background:rgba(2,6,23,0.88); padding:14px; overflow:auto; }
+    .modal-bg.open { display:block; }
+    .modal-box { max-width:900px; margin:10px auto; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; }
+    .log-box { max-height:65vh; overflow:auto; font-family:ui-monospace, Consolas, monospace; font-size:12px; background:#060913; border:1px solid var(--border); border-radius:8px; padding:10px; }
+    .log-line { padding:6px 0; border-bottom:1px solid #182238; word-break:break-word; white-space:pre-wrap; }
+    @media (max-width: 820px) {
+      .kpis { grid-template-columns:repeat(3, minmax(0, 1fr)); }
+      .grid { grid-template-columns:1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Admin Console <span id="adminBadge" class="pill warn">__ADMIN_EMAIL__</span></h1>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <button onclick="loadOverview()">Refresh</button>
+      <a class="btn-link secondary" href="/?tab=jobs">← App</a>
+    </div>
+  </header>
+
+  <div class="wrap">
+    <div class="toolbar">
+      <select id="userFilter" style="flex:1;min-width:190px;" onchange="loadOverview()">
+        <option value="">All Users</option>
+      </select>
+      <input id="searchBox" type="search" placeholder="Search company, title, email, person..." style="flex:2;min-width:200px;" oninput="renderActiveTab()" />
+      <button class="secondary" onclick="downloadCsv()">Export CSV</button>
+    </div>
+
+    <div class="kpis" id="kpiStrip"></div>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="users" onclick="setTab('users')">Users &amp; Activity</button>
+      <button class="tab-btn" data-tab="applications" onclick="setTab('applications')">Applications</button>
+      <button class="tab-btn" data-tab="referrals" onclick="setTab('referrals')">Referrals</button>
+      <button class="tab-btn" data-tab="hr_contacts" onclick="setTab('hr_contacts')">HR Contacts</button>
+      <button class="tab-btn" data-tab="outreach" onclick="setTab('outreach')">Startup Outreach</button>
+      <button class="tab-btn" data-tab="runs" onclick="setTab('runs')">Recent Runs</button>
+    </div>
+
+    <div id="tabContent">Loading database overview...</div>
+  </div>
+
+  <div id="logModal" class="modal-bg" onclick="if(event.target===this) closeLogModal()">
+    <div class="modal-box">
+      <div class="row-top" style="margin-bottom:10px;">
+        <strong id="logModalTitle" style="color:var(--accent);font-size:14px;">Run Logs</strong>
+        <button class="secondary" onclick="closeLogModal()">Close ✕</button>
+      </div>
+      <div id="logModalBody" class="log-box"></div>
+    </div>
+  </div>
+
+  <script>
+    const TOKEN = new URLSearchParams(location.search).get('token') || '';
+    const withTok = (u) => !TOKEN ? u : (u + (u.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN));
+    let DATA = null;
+    let ACTIVE_TAB = 'users';
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return 'Never';
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return iso;
+      const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+      let rel = '';
+      if (diffSec < 60) rel = diffSec + 's ago';
+      else if (diffSec < 3600) rel = Math.floor(diffSec / 60) + 'm ago';
+      else if (diffSec < 86400) rel = Math.floor(diffSec / 3600) + 'h ago';
+      else rel = Math.floor(diffSec / 86400) + 'd ago';
+      return `${rel} • ${d.toLocaleString()}`;
+    }
+
+    function setTab(t) {
+      ACTIVE_TAB = t;
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === t));
+      renderActiveTab();
+    }
+
+    function filterUser(uid) {
+      const sel = document.getElementById('userFilter');
+      sel.value = uid || '';
+      loadOverview();
+    }
+
+    function downloadCsv() {
+      const tblMap = { applications:'applications', referrals:'referrals', hr_contacts:'hr_contacts', outreach:'fresher_outreach_logs' };
+      const tbl = tblMap[ACTIVE_TAB] || 'applications';
+      const uid = document.getElementById('userFilter').value;
+      let url = `/api/admin/export.csv?table=${encodeURIComponent(tbl)}`;
+      if (uid) url += `&user_id=${encodeURIComponent(uid)}`;
+      location.href = withTok(url);
+    }
+
+    function matchesSearch(obj, q) {
+      if (!q) return true;
+      return JSON.stringify(obj || {}).toLowerCase().includes(q);
+    }
+
+    function renderActiveTab() {
+      if (!DATA) return;
+      const el = document.getElementById('tabContent');
+      const q = (document.getElementById('searchBox').value || '').trim().toLowerCase();
+
+      if (ACTIVE_TAB === 'users') {
+        const users = (DATA.users || []).filter(u => matchesSearch(u, q));
+        if (!users.length) { el.innerHTML = '<div class="card muted">No users found.</div>'; return; }
+        el.innerHTML = '<div class="grid">' + users.map(u => {
+          const p = u.profile || {};
+          const c = u.counts || {};
+          const liveBadge = u.live_running ? `<span class="pill ok">LIVE: ${esc(u.live_status || 'Running')}</span>` : `<span class="pill">${esc(u.live_status || 'Idle')}</span>`;
+          return `<div class="card">
+            <div class="card-hd">
+              <div style="min-width:0;">
+                <strong style="font-size:15px;">${esc(u.name || 'User')}</strong>
+                <div class="muted" style="word-break:break-all;">${esc(u.email)}</div>
+                <div class="muted" style="font-size:11px;">ID: ${esc(u.id)}</div>
+              </div>
+              ${liveBadge}
+            </div>
+            <div style="background:var(--card2);border:1px solid #1e293b;border-radius:8px;padding:8px 10px;margin:6px 0;">
+              <div style="font-size:12px;color:#fcd34d;font-weight:600;">Last Active: ${esc(fmtTime(u.last_active_at))}</div>
+              <div class="muted" style="margin-top:3px;word-break:break-word;">[${esc(u.last_source || '-')}] ${esc(u.last_detail || 'No activity yet')}</div>
+            </div>
+            <div class="mini-stats">
+              <div class="mini"><strong>${c.applications || 0}</strong><span>Applied (${c.linkedin_applied || 0} LI / ${c.naukri_applied || 0} NK)</span></div>
+              <div class="mini"><strong>${c.referrals || 0}</strong><span>Referrals</span></div>
+              <div class="mini"><strong>${c.hr_contacts || 0}</strong><span>HR Emails</span></div>
+              <div class="mini"><strong>${c.sessions || 0}</strong><span>Logins</span></div>
+            </div>
+            <div class="muted" style="line-height:1.45;margin-top:6px;">
+              <div><strong>Keywords:</strong> ${esc(p.keywords || '-')}</div>
+              <div><strong>Exp / CTC:</strong> ${esc(p.experience_years || '-')} yrs | Expected ${esc(p.expected_ctc || '-')} | Loc: ${esc(p.locations || '-')}</div>
+              <div><strong>Resume:</strong> ${p.has_resume ? ('Uploaded (' + (p.resume_chars || 0) + ' chars)') : 'None'} | <strong>Min Match:</strong> ${esc(p.min_match_score ?? '-')}%</div>
+            </div>
+            <div style="margin-top:10px;display:flex;gap:8px;">
+              <button class="secondary" style="flex:1;" onclick="filterUser('${esc(u.id)}')">Filter Data for User</button>
+            </div>
+          </div>`;
+        }).join('') + '</div>';
+        return;
+      }
+
+      if (ACTIVE_TAB === 'applications') {
+        const rows = (DATA.applications || []).filter(r => matchesSearch(r, q));
+        if (!rows.length) { el.innerHTML = '<div class="card muted">No applications found.</div>'; return; }
+        el.innerHTML = rows.map(r => `<div class="row-card">
+          <div class="row-top">
+            <div>
+              <strong>${esc(r.company || 'Unknown')}</strong> — <span>${esc(r.job_title)}</span>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <span class="pill ${r.platform === 'linkedin' ? 'li' : 'nk'}">${esc(r.platform)}</span>
+              <span class="pill ok">${esc(r.match_score || 0)}%</span>
+            </div>
+          </div>
+          <div class="muted">${esc(fmtTime(r.created_at))} • User: ${esc(r.user_name || r.user_id)}</div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;font-size:12px;">
+            ${r.job_url ? `<a href="${esc(r.job_url)}" target="_blank" style="color:var(--accent);">Open Job ↗</a>` : ''}
+            ${r.hr_email ? `<a href="mailto:${esc(r.hr_email)}" style="color:#4ade80;">${esc(r.hr_email)}</a>` : ''}
+          </div>
+        </div>`).join('');
+        return;
+      }
+
+      if (ACTIVE_TAB === 'referrals') {
+        const rows = (DATA.referrals || []).filter(r => matchesSearch(r, q));
+        if (!rows.length) { el.innerHTML = '<div class="card muted">No referrals found.</div>'; return; }
+        el.innerHTML = rows.map(r => `<div class="row-card">
+          <div class="row-top">
+            <div><strong>${esc(r.person_name)}</strong> @ <strong>${esc(r.company)}</strong></div>
+            <span class="pill">${esc(r.role_category || 'Employee')}</span>
+          </div>
+          <div class="muted">Role: ${esc(r.job_title || '-')} • ${esc(fmtTime(r.created_at))} • User: ${esc(r.user_name || r.user_id)}</div>
+          ${r.profile_url ? `<a href="${esc(r.profile_url)}" target="_blank" style="color:var(--accent);font-size:12px;">Profile ↗</a>` : ''}
+        </div>`).join('');
+        return;
+      }
+
+      if (ACTIVE_TAB === 'hr_contacts') {
+        const rows = (DATA.hr_contacts || []).filter(r => matchesSearch(r, q));
+        if (!rows.length) { el.innerHTML = '<div class="card muted">No HR contacts found.</div>'; return; }
+        el.innerHTML = rows.map(r => `<div class="row-card">
+          <div class="row-top">
+            <div><strong>${esc(r.company)}</strong></div>
+            <a href="mailto:${esc(r.hr_email)}" style="color:#4ade80;font-weight:600;font-size:13px;">${esc(r.hr_email)}</a>
+          </div>
+          <div class="muted">${esc(r.job_title || '-')} • ${esc(fmtTime(r.created_at))} • User: ${esc(r.user_name || r.user_id)}</div>
+          ${r.job_url ? `<a href="${esc(r.job_url)}" target="_blank" style="color:var(--accent);font-size:12px;">Job Link ↗</a>` : ''}
+        </div>`).join('');
+        return;
+      }
+
+      if (ACTIVE_TAB === 'outreach') {
+        const comps = (DATA.funded_companies || []).filter(r => matchesSearch(r, q));
+        const logs = (DATA.fresher_outreach_logs || []).filter(r => matchesSearch(r, q));
+        el.innerHTML = `<h3 style="margin:6px 0 10px 0;font-size:15px;">Discovered Startups (${comps.length})</h3>` +
+          (comps.length ? comps.map(c => `<div class="row-card">
+            <div class="row-top">
+              <strong>${esc(c.company_name)}</strong>
+              <div><span class="pill">${esc(c.funding_round || 'Startup')} ${esc(c.amount || '')}</span> <span class="pill ok">${esc(c.fit_score || 0)}%</span> <span class="pill warn">${esc(c.status)}</span></div>
+            </div>
+            <div class="muted">${esc(c.location || '-')} • User: ${esc(c.user_name || c.user_id)} • ${esc(fmtTime(c.created_at))}</div>
+          </div>`).join('') : '<div class="card muted">No startups found.</div>') +
+          `<h3 style="margin:14px 0 10px 0;font-size:15px;">Startup Outreach Invites (${logs.length})</h3>` +
+          (logs.length ? logs.map(l => `<div class="row-card">
+            <div class="row-top">
+              <div><strong>${esc(l.person_name)}</strong> @ <strong>${esc(l.company_name)}</strong></div>
+              <span class="pill">${esc(l.role_tier || '-')}</span>
+            </div>
+            <div class="muted">${esc(fmtTime(l.created_at))} • User: ${esc(l.user_name || l.user_id)}</div>
+            ${l.note_used ? `<div style="font-size:12px;color:#cbd5e1;">${esc(l.note_used)}</div>` : ''}
+          </div>`).join('') : '<div class="card muted">No outreach invites found.</div>');
+        return;
+      }
+
+      if (ACTIVE_TAB === 'runs') {
+        const runs = (DATA.runs || []).filter(r => matchesSearch(r, q));
+        if (!runs.length) { el.innerHTML = '<div class="card muted">No runs recorded.</div>'; return; }
+        el.innerHTML = runs.map(r => `<div class="row-card">
+          <div class="row-top">
+            <strong style="font-size:13px;">${esc(r.run_id)}</strong>
+            <div><span class="pill ${r.status === 'success' ? 'ok' : (r.status === 'error' ? 'warn' : '')}">${esc(r.status || 'unknown')}</span></div>
+          </div>
+          <div style="font-size:13px;">${esc(r.task || '')}</div>
+          <div class="row-top">
+            <span class="muted">User: ${esc(r.user_id || 'default')} • ${esc(r.summary || '')}</span>
+            <button class="secondary" style="padding:6px 10px;min-height:32px;font-size:12px;" onclick="viewRunLogs('${esc(r.run_id)}')">Inspect Logs</button>
+          </div>
+        </div>`).join('');
+      }
+    }
+
+    async function viewRunLogs(runId) {
+      document.getElementById('logModalTitle').textContent = 'Run Logs: ' + runId;
+      document.getElementById('logModalBody').innerHTML = '<div class="muted">Loading...</div>';
+      document.getElementById('logModal').classList.add('open');
+      const res = await fetch(withTok(`/api/admin/runs/${encodeURIComponent(runId)}/events`));
+      if (!res.ok) {
+        document.getElementById('logModalBody').innerHTML = `<div class="muted">Failed to load logs (${res.status})</div>`;
+        return;
+      }
+      const evs = await res.json();
+      document.getElementById('logModalBody').innerHTML = evs.map(e => `<div class="log-line">${esc(e.human || JSON.stringify(e))}</div>`).join('') || '<div class="muted">No events.</div>';
+    }
+
+    function closeLogModal() {
+      document.getElementById('logModal').classList.remove('open');
+    }
+
+    async function loadOverview() {
+      const sel = document.getElementById('userFilter');
+      const curUid = sel.value;
+      const url = withTok('/api/admin/overview?limit=250' + (curUid ? '&user_id=' + encodeURIComponent(curUid) : ''));
+      const res = await fetch(url);
+      if (res.status === 401) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+      if (!res.ok) {
+        document.getElementById('tabContent').innerHTML = `<div class="card" style="color:#fca5a5;">Access error (${res.status}): ${esc(await res.text())}</div>`;
+        return;
+      }
+      DATA = await res.json();
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">All Users (' + (DATA.users || []).length + ')</option>' +
+        (DATA.users || []).map(u => `<option value="${esc(u.id)}">${esc(u.name)} (${esc(u.email)})</option>`).join('');
+      sel.value = prev;
+
+      const t = DATA.totals || {};
+      document.getElementById('kpiStrip').innerHTML = [
+        ['Users', t.users || 0],
+        ['Applied', t.applications || 0],
+        ['Referrals', t.referrals || 0],
+        ['HR Emails', t.hr_contacts || 0],
+        ['Startups', t.funded_companies || 0],
+        ['Invites', t.fresher_outreach_logs || 0]
+      ].map(([lbl, num]) => `<div class="kpi"><div class="num">${num}</div><div class="lbl">${lbl}</div></div>`).join('');
+      renderActiveTab();
+    }
+
+    loadOverview();
   </script>
 </body>
 </html>
@@ -2270,6 +2601,25 @@ def _multi_user_required() -> bool:
     return os.getenv("MULTI_USER_REQUIRED", "").strip().lower() in {"1", "true", "yes"}
 
 
+def _is_admin_user(uid: str, user: Optional[dict[str, Any]]) -> bool:
+    raw_admins = os.getenv("ADMIN_EMAILS", "").strip()
+    allowed = (
+        {e.strip().lower() for e in raw_admins.split(",") if e.strip()}
+        if raw_admins
+        else {"annamalaideveloper@gmail.com", "annamalaieswarancse@gmail.com"}
+    )
+    if user is not None:
+        return (user.get("email") or "").strip().lower() in allowed
+    return uid == "default" and not _multi_user_required()
+
+
+def _require_admin(request: Request, state: DashboardState) -> tuple[str, Optional[dict[str, Any]]]:
+    uid, user = _resolve_user_context(request, state)
+    if not _is_admin_user(uid, user):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return uid, user
+
+
 def _verify_http_auth(request: Request, state: DashboardState) -> None:
     session_tok = (
         request.cookies.get("agent_session")
@@ -2369,7 +2719,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     @app.get("/api/auth/me")
     async def api_auth_me(request: Request) -> dict[str, Any]:
         uid, user = _resolve_user_context(request, state)
-        return {"user_id": uid, "user": user, "multi_user_required": _multi_user_required()}
+        return {
+            "user_id": uid,
+            "user": user,
+            "multi_user_required": _multi_user_required(),
+            "is_admin": _is_admin_user(uid, user),
+        }
 
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> Response:
@@ -2379,6 +2734,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             return RedirectResponse(url="/login", status_code=302)
         mobile_url = state.mobile_url
         qr_svg = build_qr_svg(mobile_url)
+        is_admin = _is_admin_user(uid, user)
         page = _DESKTOP_HTML.replace("__DEFAULT_MODEL__", cfg.llm.model)
         page = page.replace("__PAIR_TOKEN__", state.pairing_token)
         page = page.replace("__MOBILE_URL__", mobile_url)
@@ -2386,19 +2742,89 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         page = page.replace("__USER_BADGE__", user["email"] if user else "Local Mode")
         page = page.replace("__AUTH_LINK_TEXT__", "Switch User" if user else "Sign In / Sign Up")
         page = page.replace("__LOGOUT_DISPLAY__", "inline-block" if user else "none")
+        page = page.replace("__ADMIN_DISPLAY__", "inline-block" if is_admin else "none")
         page = page.replace(f'<option value="{cfg.llm.provider}">', f'<option value="{cfg.llm.provider}" selected>')
         return HTMLResponse(content=page)
 
     @app.get("/mobile", response_class=HTMLResponse)
     async def mobile_index(request: Request) -> Response:
         try:
-            _uid, _user = _resolve_user_context(request, state)
+            uid, user = _resolve_user_context(request, state)
         except HTTPException:
             return RedirectResponse(url="/login", status_code=302)
+        is_admin = _is_admin_user(uid, user)
         page = _MOBILE_HTML.replace("__PAIR_TOKEN__", state.pairing_token)
+        page = page.replace("__ADMIN_DISPLAY__", "inline-block" if is_admin else "none")
         resp = HTMLResponse(content=page)
         resp.set_cookie("agent_token", state.pairing_token, httponly=False, samesite="lax")
         return resp
+
+    @app.get("/admin", response_class=HTMLResponse)
+    async def admin_page(request: Request) -> Response:
+        try:
+            uid, user = _resolve_user_context(request, state)
+        except HTTPException:
+            return RedirectResponse(url="/login?next=/admin", status_code=302)
+        if not _is_admin_user(uid, user):
+            raise HTTPException(status_code=403, detail="Admin access required")
+        admin_label = str(user.get("email")) if user else "Local Admin"
+        return HTMLResponse(content=_ADMIN_HTML.replace("__ADMIN_EMAIL__", admin_label))
+
+    @app.get("/api/admin/overview")
+    async def api_admin_overview(
+        request: Request,
+        user_id: Optional[str] = None,
+        limit: int = 250,
+    ) -> dict[str, Any]:
+        _require_admin(request, state)
+        overview = state.job_tracker.get_admin_overview(user_id=user_id, limit=limit)
+        for u in overview.get("users", []):
+            ws_u = state.workspaces.get(str(u["id"]))
+            u["live_status"] = ws_u.status_label if ws_u else "Idle"
+            u["live_running"] = bool(
+                ws_u
+                and (
+                    ws_u.job_hunter.is_running
+                    or ws_u.fresher_runner.running
+                    or (ws_u.active_thread and ws_u.active_thread.is_alive())
+                )
+            )
+        overview["runs"] = list_runs(cfg.logging.runs_dir, user_id=(user_id or "").strip() or None)[:limit]
+        return overview
+
+    def _load_formatted_run_events(runs_dir: str | Path, run_id: str, owner_uid: Optional[str] = None) -> list[dict[str, Any]]:
+        root = Path(runs_dir).resolve()
+        run_dir = (root / run_id).resolve()
+        if run_dir == root or run_dir.parent != root or not run_dir.is_dir():
+            raise HTTPException(status_code=404, detail="Run not found")
+        if owner_uid is not None and get_run_owner(run_dir) != owner_uid:
+            raise HTTPException(status_code=404, detail="Run not found")
+        events = load_run_events(run_dir)
+        for ev in events:
+            if not ev.get("human"):
+                ev["human"] = format_event_human(ev)
+        return events
+
+
+    @app.get("/api/admin/runs/{run_id}/events")
+    async def api_admin_run_events(run_id: str, request: Request) -> list[dict[str, Any]]:
+        _require_admin(request, state)
+        return _load_formatted_run_events(cfg.logging.runs_dir, run_id)
+
+    @app.get("/api/admin/export.csv")
+    async def api_admin_export_csv(
+        request: Request,
+        table: str = "applications",
+        user_id: Optional[str] = None,
+    ) -> PlainTextResponse:
+        _require_admin(request, state)
+        csv_body = state.job_tracker.export_admin_csv(table=table, user_id=user_id)
+        safe_tbl = re.sub(r"[^a-z0-9_]", "", (table or "applications").lower()) or "applications"
+        return PlainTextResponse(
+            content=csv_body,
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename=admin_{safe_tbl}.csv"},
+        )
 
     @app.get("/browser", response_class=HTMLResponse)
     async def browser_page(request: Request) -> Response:
@@ -2443,13 +2869,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     @app.get("/api/runs/{run_id}/events")
     async def api_run_events(run_id: str, request: Request) -> list[dict[str, Any]]:
         uid, _ = _resolve_user_context(request, state)
-        run_dir = Path(cfg.logging.runs_dir) / run_id
-        if not run_dir.exists() or get_run_owner(run_dir) != uid:
-            raise HTTPException(status_code=404, detail="Run not found")
-        events = load_run_events(run_dir)
-        for ev in events:
-            ev["human"] = format_event_human(ev)
-        return events
+        return _load_formatted_run_events(cfg.logging.runs_dir, run_id, owner_uid=uid)
 
     @app.get("/api/runs/{run_id}/screenshots/{filename}")
     async def api_screenshot(run_id: str, filename: str, request: Request) -> FileResponse:
