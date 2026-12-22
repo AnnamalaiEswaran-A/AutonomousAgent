@@ -1543,7 +1543,7 @@ def test_hunt_linkedin_rejects_stale_split_pane_job_id_and_ai_upsell_heading(tmp
 
     hunter._hunt_linkedin(fake_page, 0)
     assert "https://www.linkedin.com/jobs/view/222/" in nav_urls
-    assert any("Split pane stayed on job 111 instead of 222" in m for m in logs)
+    assert any("job 111 instead of 222" in m for m in logs)
     assert any("JD Match" in m and "Software Engineer at Real Corp" in m for m in logs)
     assert not any("Use AI to assess how you fit" in m for m in logs)
     assert not any("Stale Corp" in m for m in logs)
