@@ -1478,3 +1478,74 @@ def test_detect_verification_challenge_and_wait_resume(tmp_path):
     assert hunter._wait_if_verification_challenge(p_recap, "Naukri Job (Acme)") is True
     assert len(asked) == 2
 
+
+def test_hunt_linkedin_rejects_stale_split_pane_job_id_and_ai_upsell_heading(tmp_path):
+    import threading
+    from unittest.mock import MagicMock
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.llm.base import BaseLLMClient, LLMResponse
+    from desktop_agent.logging_utils import RunRecorder
+
+    class _ScoreLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text='{"match_score": 88, "reason": "Strong fit", "experience_match": true}')
+
+    db = JobTrackerDB(tmp_path / "li_pane.db")
+    rec = RunRecorder.create(tmp_path / "runs", "Split pane test")
+    hunter = PlaywrightJobHunter(
+        profile=JobProfile(keywords="Software Engineer", experience_years="2", min_match_score=50, enable_referrals=False),
+        tracker=db,
+        llm=_ScoreLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        profile_dir=tmp_path / "pw_pane",
+    )
+    hunter._ensure_linkedin_login = lambda _p: True  # type: ignore[method-assign]
+
+    nav_urls = []
+    state = {"url": "https://www.linkedin.com/jobs/search/?keywords=Software%20Engineer"}
+    fake_page = MagicMock()
+    fake_page.title.return_value = "Jobs | LinkedIn"
+    fake_page.screenshot.return_value = b"jpg"
+    fake_page.goto.side_effect = lambda u, **_kw: (nav_urls.append(u), state.__setitem__("url", u), setattr(fake_page, "url", u))
+    fake_page.url = state["url"]
+
+    # First detail call has stale paneJobId=111 ("Stale Corp"), triggering goto(/jobs/view/222/) -> Real Corp
+    # Even if DOM returned "Use AI to assess how you fit", card title "Software Engineer" must be preserved
+    fake_page.evaluate.side_effect = [
+        [{"jobId": "222", "componentKey": "job-card-component-ref-222", "title": "Software Engineer", "company": "Real Corp", "href": "https://www.linkedin.com/jobs/view/222/"}],
+        "Software Engineer",
+        {"title": "Software Engineer", "company": "Stale Corp", "compHref": "https://www.linkedin.com/company/stale/", "paneJobId": "111", "pageTitle": "Software Engineer | Stale Corp | LinkedIn", "jdText": "Stale JD"},
+        {"title": "Use AI to assess how you fit", "company": "Real Corp", "compHref": "https://www.linkedin.com/company/realcorp/", "paneJobId": "222", "pageTitle": "Software Engineer | Real Corp | LinkedIn", "jdText": "Build scalable .NET Core, C#, SQL, and Python backend microservices for enterprise customers."},
+    ]
+
+    # Easy Apply not present on this mock -> skips cleanly without error; inspect HR/tracker/logs
+    easy_loc = MagicMock()
+    easy_loc.count.return_value = 0
+    card_loc = MagicMock()
+    card_loc.count.return_value = 1
+
+    def _loc(sel):
+        m = MagicMock()
+        if "componentkey" in sel:
+            m.first = card_loc
+        elif "Easy Apply" in sel:
+            m.first = easy_loc
+        else:
+            m.first = MagicMock(count=MagicMock(return_value=0))
+        return m
+
+    fake_page.locator.side_effect = _loc
+    logs = []
+    hunter._log = lambda msg, **_kw: logs.append(msg)  # type: ignore[method-assign]
+
+    hunter._hunt_linkedin(fake_page, 0)
+    assert "https://www.linkedin.com/jobs/view/222/" in nav_urls
+    assert any("Split pane stayed on job 111 instead of 222" in m for m in logs)
+    assert any("JD Match" in m and "Software Engineer at Real Corp" in m for m in logs)
+    assert not any("Use AI to assess how you fit" in m for m in logs)
+    assert not any("Stale Corp" in m for m in logs)
+
+
