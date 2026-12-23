@@ -68,3 +68,69 @@ def test_extract_xy_and_human_log_formatting():
     line = format_event_human({"type": "llm_response", "step": 3, "tool_calls": [{"name": "click", "args": {"x": [799, 456]}}]})
     assert line == "Step 3 • Clicked at (799, 456)"
     assert format_event_human({"type": "tool_result", "step": 3, "tool": "click", "result": {"ok": True}}) is None
+
+
+def test_linux_browser_launch_shell_fallback_and_display_env(monkeypatch, tmp_path):
+    """On Linux containers, browser aliases resolve Playwright Chromium and shell commands fall back to bash/sh cleanly."""
+    from types import SimpleNamespace
+    from desktop_agent.actions import app_ctrl, input_ctrl, shell_ctrl
+    from desktop_agent.perception import windows
+
+    windows.set_x_display(":99")
+    try:
+        assert windows.get_x_display() == ":99"
+        assert windows.get_subprocess_env()["DISPLAY"] == ":99"
+
+        monkeypatch.setattr(app_ctrl.sys, "platform", "linux")
+        monkeypatch.setattr(app_ctrl, "_find_linux_browser", lambda: "/usr/bin/chromium")
+        monkeypatch.setattr(app_ctrl.tempfile, "gettempdir", lambda: str(tmp_path))
+        spawned = {}
+
+        def _fake_popen(cmd, **kw):
+            spawned["cmd"] = cmd
+            spawned["env"] = kw.get("env", {})
+            return SimpleNamespace(pid=4321, poll=lambda: None)
+
+        monkeypatch.setattr(app_ctrl.subprocess, "Popen", _fake_popen)
+        monkeypatch.setattr(app_ctrl.time, "sleep", lambda _s: None)
+        res = app_ctrl.launch_application("chrome", ["https://www.google.com"])
+        assert res["ok"] is True
+        assert spawned["cmd"][0] == "/usr/bin/chromium"
+        assert "--no-sandbox" in spawned["cmd"]
+        assert "https://www.google.com" in spawned["cmd"]
+        assert spawned["env"]["DISPLAY"] == ":99"
+
+        # Missing app returns error instead of false ok:True
+        monkeypatch.setattr(app_ctrl.shutil, "which", lambda _n: None)
+        missing = app_ctrl.launch_application("nonexistent-app-xyz")
+        assert missing["ok"] is False
+
+        # Linux xdotool input forwarding uses active X display
+        x_calls = []
+        monkeypatch.setattr(input_ctrl, "user32", None)
+        monkeypatch.setattr(input_ctrl.shutil, "which", lambda n: "/usr/bin/xdotool" if n == "xdotool" else None)
+        monkeypatch.setattr(
+            input_ctrl.subprocess,
+            "run",
+            lambda argv, **kw: x_calls.append((argv, kw.get("env", {}).get("DISPLAY"))) or SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        input_ctrl.click_mouse(320, 240)
+        input_ctrl.send_hotkey(["ctrl", "l"])
+        input_ctrl.type_text("google.com", press_enter=True)
+        assert any("click" in c[0] and c[1] == ":99" for c in x_calls)
+        assert any("Control_L+l" in c[0] for c in x_calls)
+
+        # Linux shell fallback skips Windows powershell binary
+        sh_calls = []
+        monkeypatch.setattr(shell_ctrl.sys, "platform", "linux")
+        monkeypatch.setattr(shell_ctrl.shutil, "which", lambda n: "/bin/bash" if n == "bash" else None)
+        monkeypatch.setattr(
+            shell_ctrl.subprocess,
+            "run",
+            lambda argv, **kw: sh_calls.append(argv) or SimpleNamespace(returncode=0, stdout="linux-ok", stderr=""),
+        )
+        sres = shell_ctrl.run_powershell("echo linux-ok")
+        assert sres["ok"] is True and sres["stdout"] == "linux-ok"
+        assert sh_calls[0][0] == "/bin/bash"
+    finally:
+        windows.set_x_display(None)

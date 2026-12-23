@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import itertools
+import os
+import sys
 import time
 from typing import Any, Callable, Optional
 
@@ -32,6 +35,21 @@ Execution principles:
 7. In multi-step dialogs or web forms (e.g., Easy Apply), if the Next / Review / Submit button is not visible at the bottom, scroll down inside the dialog (`scroll(dy=-5, x=500, y=500)`) instead of clicking empty space repeatedly.
 8. When the task is complete (or genuinely impossible), call `finish_task` with status and an accurate summary based strictly on observed results.
 """
+
+
+_LINUX_ADDENDUM = """
+
+Cloud Linux Desktop Environment:
+- You are running in a Linux cloud desktop container with an Xvfb virtual screen (1366x840) and Chromium installed.
+- To open Chrome or browse a website, call `launch_app(command="chrome", args=["https://www.google.com"])` (or `launch_app(command="chrome")`), NOT `msedge` or Windows PowerShell `Start-Process`.
+- After launching Chromium, interact visually using `click(x, y)`, `type_text(..., press_enter=true)`, `hotkey(["ctrl", "l"])`, `press_key`, and `scroll`.
+- Note: `run_powershell` executes standard Linux `bash` commands in this environment — do not pass PowerShell cmdlets like `Start-Process` or `Get-Process`."""
+
+
+def _build_system_prompt() -> str:
+    if sys.platform != "win32":
+        return SYSTEM_PROMPT + _LINUX_ADDENDUM
+    return SYSTEM_PROMPT
 
 
 EventCallback = Callable[[dict[str, Any]], None]
@@ -66,7 +84,7 @@ class DesktopAgentRunner:
     def _observe(self) -> tuple[Optional[screen.ScreenCapture], Optional[windows.WindowInfo], list[uia.UIElement], Optional[str]]:
         active_win = windows.get_active_window()
         elements: list[uia.UIElement] = []
-        if self.config.perception.include_uia_tree:
+        if self.config.perception.include_uia_tree and sys.platform == "win32":
             elements = uia.inspect_active_ui(
                 hwnd=active_win.hwnd if active_win else None,
                 max_elements=self.config.perception.max_uia_elements,
@@ -116,7 +134,10 @@ class DesktopAgentRunner:
                 label = el.name or el.automation_id or "(unlabeled)"
                 lines.append(f"  [{el.id}] {el.control_type}: {label!r} enabled={el.is_enabled}")
         else:
-            lines.append("Interactive UI elements: none detected (use visual coordinates or PowerShell).")
+            lines.append(
+                "Interactive UI elements: none detected (use visual coordinates or "
+                + ("PowerShell)." if sys.platform == "win32" else "bash).")
+            )
         if stall_warning:
             lines.append(f"\nWARNING: {stall_warning}")
         return "\n".join(lines)
@@ -143,8 +164,18 @@ class DesktopAgentRunner:
         steps_taken = 0
         empty_tool_tries = 0
         pending_stall_warning: Optional[str] = None
+        sys_prompt = _build_system_prompt()
 
+        display_cm: Any = contextlib.nullcontext(None)
+        if sys.platform != "win32" and not (os.environ.get("DISPLAY") or "").strip():
+            from desktop_agent.jobs.playwright_hunter import linux_xvfb_display
+
+            display_cm = linux_xvfb_display(start_openbox=True, expose_vnc=False)
+
+        xvfb_info = display_cm.__enter__()
         try:
+            if isinstance(xvfb_info, dict):
+                windows.set_x_display(xvfb_info.get("env", {}).get("DISPLAY"))
             for step in itertools.count(1):
                 steps_taken = step
                 if self.safety.check_failsafe() or not self.safety.wait_if_paused():
@@ -190,7 +221,7 @@ class DesktopAgentRunner:
                     )
                 )
                 response = self.llm.generate(
-                    system_prompt=SYSTEM_PROMPT,
+                    system_prompt=sys_prompt,
                     messages=memory.build_context_messages(),
                     tools=TOOL_DEFINITIONS,
                 )
@@ -283,6 +314,11 @@ class DesktopAgentRunner:
 
                 time.sleep(self.config.agent.action_delay_seconds)
         finally:
+            windows.set_x_display(None)
+            try:
+                display_cm.__exit__(None, None, None)
+            except Exception:
+                pass
             self.safety.stop_hotkey_listener()
             self.recorder.finish(status=status, summary=summary, steps_taken=steps_taken)
             self._emit("run_finished", steps_taken, status=status, summary=summary, run_dir=str(self.recorder.run_dir))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import sys
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
@@ -11,6 +12,7 @@ import mss
 from mss.exception import ScreenShotError
 from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
+from desktop_agent.perception import windows
 from desktop_agent.perception.uia import UIElement
 
 
@@ -99,18 +101,23 @@ def capture_screen(
     jpeg_quality: int = 82,
     draw_grid: bool = False,
     som_elements: Optional[list[UIElement]] = None,
+    display: Optional[str] = None,
 ) -> ScreenCapture:
     """Capture the target monitor, compute hash, annotate optionally, and encode as JPEG."""
     origin_x, origin_y = 0, 0
+    disp = display or windows.get_x_display()
     try:
-        with mss.MSS() as sct:
+        ctx_mgr = mss.mss(display=disp) if (disp and sys.platform != "win32") else mss.mss()
+        with ctx_mgr as sct:
             monitors = sct.monitors
             idx = monitor_index if 0 <= monitor_index < len(monitors) else 1
             mon = monitors[idx]
             origin_x, origin_y = int(mon["left"]), int(mon["top"])
             shot = sct.grab(mon)
             img = Image.frombytes("RGB", shot.size, shot.rgb)
-    except ScreenShotError:
+    except Exception as mss_exc:
+        if sys.platform != "win32":
+            raise RuntimeError(f"Linux X11 screen capture failed (DISPLAY={disp!r}): {mss_exc}") from mss_exc
         try:
             img = ImageGrab.grab().convert("RGB")
         except Exception as exc:

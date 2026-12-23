@@ -1749,6 +1749,122 @@ def test_external_site_job_saves_link_and_sends_aligned_referral(tmp_path):
     assert db2.list_applications(user_id="usr_ext") == []
 
 
+def test_referral_note_quota_fallback_custom_invite_and_fast_fail(tmp_path):
+    """Referrals must fall back via Back -> Send without a note on monthly quota, handle <a> custom-invite, and exit fast on failing profile tabs."""
+    import threading
+    from unittest.mock import MagicMock
+
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.logging_utils import RunRecorder
+
+    db = JobTrackerDB(tmp_path / "ref_quota.db")
+    prof = JobProfile(
+        keywords="Software Engineer in india, .NET",
+        enable_referrals=True,
+        referrals_per_company=5,
+        referral_targets=["HR / Recruiter", "Managers / Lead", "Same Role Employee"],
+    )
+    hunter = PlaywrightJobHunter(
+        profile=prof,
+        tracker=db,
+        llm=MagicMock(),
+        recorder=RunRecorder.create(tmp_path / "runs", "RefQuotaTest"),
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        user_id="usr_rq",
+        profile_dir=tmp_path / "pw_rq",
+    )
+
+    # 1) Quota exhausted after clicking Add a note -> Back reveals Send without a note, and marks quota exhausted
+    page = MagicMock()
+    page.url = "https://www.linkedin.com/in/arpit-s/"
+    modal = MagicMock()
+    modal_texts = [
+        "Invite Arpit S to connect",
+        "You've reached the monthly limit of personalized invitations. Upgrade to Premium.",
+    ]
+    modal.inner_text.side_effect = lambda **_kw: modal_texts.pop(0) if modal_texts else "quota"
+
+    note_btn = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True), is_enabled=MagicMock(return_value=True))
+    back_btn = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True))
+    send_no_note_calls = [0]
+    send_no_note = MagicMock()
+    send_no_note.count.side_effect = lambda: 0 if send_no_note_calls[0] == 0 else 1
+    send_no_note.is_visible.return_value = True
+    send_no_note.is_enabled.return_value = True
+    back_btn.click.side_effect = lambda **_kw: send_no_note_calls.__setitem__(0, 1)
+
+    empty_loc = MagicMock(count=MagicMock(return_value=0), first=MagicMock(count=MagicMock(return_value=0)))
+
+    def _modal_loc(sel):
+        if "Add a note" in sel:
+            return MagicMock(first=note_btn, count=MagicMock(return_value=1))
+        if "Back" in sel:
+            return MagicMock(first=back_btn, count=MagicMock(return_value=1))
+        if "Send without a note" in sel:
+            return MagicMock(first=send_no_note, count=MagicMock(return_value=0))
+        return empty_loc
+
+    modal.locator.side_effect = _modal_loc
+    page.locator.side_effect = lambda sel: MagicMock(first=modal) if "dialog:visible" in sel else empty_loc
+
+    sent, weekly = hunter._send_referral_connect_modal(
+        page, "HR / Recruiter", "Postman", "Software Engineer", "Arpit S", "https://www.linkedin.com/in/arpit-s/"
+    )
+    assert sent is True
+    assert weekly is False
+    assert hunter.referral_note_quota_exhausted is True
+    back_btn.click.assert_called_once()
+    send_no_note.click.assert_called_once()
+    assert len(db.list_referrals("Postman", user_id="usr_rq")) == 1
+
+    # 2) /preload/custom-invite/ URL uses <main> instead of <dialog> and respects referral_note_quota_exhausted
+    ci_page = MagicMock()
+    ci_page.url = "https://www.linkedin.com/preload/custom-invite/?vanityName=priya"
+    ci_main = MagicMock()
+    ci_main.inner_text.return_value = "Send without a note"
+    ci_send = MagicMock(count=MagicMock(return_value=1), is_visible=MagicMock(return_value=True), is_enabled=MagicMock(return_value=True))
+    ci_main.locator.side_effect = lambda sel: (
+        MagicMock(first=ci_send, count=MagicMock(return_value=1))
+        if "Send without a note" in sel
+        else MagicMock(first=MagicMock(count=MagicMock(return_value=0)), count=MagicMock(return_value=0))
+    )
+    ci_page.locator.side_effect = lambda sel: MagicMock(first=ci_main) if sel == "main" else empty_loc
+    sent2, weekly2 = hunter._send_referral_connect_modal(
+        ci_page, "Managers / Lead", "Luxoft", "Back End Developer", "Priya", "https://www.linkedin.com/in/priya/"
+    )
+    assert sent2 is True
+    assert weekly2 is False
+    ci_send.click.assert_called_once()
+
+    # 3) _invite_referrals_via_profiles exits fast after 4 consecutive failures instead of hanging on 20 tabs
+    people_page = MagicMock()
+    people_page.evaluate.return_value = [
+        {"name": f"Person {i}", "href": f"https://www.linkedin.com/in/person-{i}", "cardText": ""}
+        for i in range(15)
+    ]
+    prof_tab = MagicMock()
+    people_page.context.new_page.return_value = prof_tab
+    hunter.click_profile_top_card_connect = MagicMock(return_value=False)
+    sent3, weekly3 = hunter._invite_referrals_via_profiles(
+        people_page, "HR / Recruiter", "Trilegal", "Full Stack Engineer", 10, set(), 9999999999.0
+    )
+    assert sent3 == 0
+    assert weekly3 is False
+    assert hunter.click_profile_top_card_connect.call_count == 4
+
+    # 4) Same Role Employee strips trailing " in india" from keyword when building People tab URLs
+    visited_urls: list[str] = []
+    search_page = MagicMock()
+    search_page.url = "https://www.linkedin.com/company/luxoft/people/"
+    search_page.goto.side_effect = lambda u, **_kw: visited_urls.append(u)
+    search_page.locator.return_value.count.return_value = 0
+    search_page.evaluate.return_value = []
+    hunter._send_linkedin_referrals(search_page, "https://www.linkedin.com/company/luxoft/", "Luxoft", "Back End Developer")
+    assert any("keywords=Software+Engineer" in u and "in+india" not in u for u in visited_urls)
+
+
 
 
 

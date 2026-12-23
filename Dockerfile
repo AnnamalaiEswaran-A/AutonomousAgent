@@ -11,7 +11,7 @@ COPY pyproject.toml README.md ./
 RUN mkdir -p src/desktop_agent && touch src/desktop_agent/__init__.py
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libatomic1 ca-certificates xvfb x11vnc openbox novnc xauth \
+    && apt-get install -y --no-install-recommends libatomic1 ca-certificates xvfb x11vnc openbox novnc xauth xdotool \
     && pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -e . \
     && playwright install --with-deps chromium \

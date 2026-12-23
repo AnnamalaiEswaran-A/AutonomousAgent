@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import sys
 from typing import Optional
+
+from desktop_agent.perception import windows
 
 
 def _truncate(text: str, limit: int = 8000) -> str:
@@ -15,11 +19,21 @@ def _truncate(text: str, limit: int = 8000) -> str:
 
 
 def run_powershell(command: str, timeout: int = 30, cwd: Optional[str] = None) -> dict:
-    """Execute a PowerShell command and return exit code, stdout, and stderr."""
+    """Execute PowerShell on Windows, or fall back to bash/sh inside Linux containers."""
     try:
+        ps_bin = shutil.which("powershell") or shutil.which("pwsh")
+        if ps_bin:
+            argv = [ps_bin, "-NoProfile", "-NonInteractive", "-Command", command]
+        elif sys.platform != "win32":
+            shell_bin = shutil.which("bash") or "/bin/sh"
+            argv = [shell_bin, "-lc" if "bash" in shell_bin else "-c", command]
+        else:
+            argv = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            argv,
             cwd=cwd or None,
+            env=windows.get_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=max(1, min(timeout, 300)),
