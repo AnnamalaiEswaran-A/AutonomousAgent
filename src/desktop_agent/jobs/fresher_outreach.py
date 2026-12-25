@@ -360,6 +360,9 @@ class FresherOutreachEngine:
                 continue
             href = str(item.get("href") or "").strip()
             pname = str(item.get("name") or "").strip() or "Colleague"
+            card_txt = str(item.get("cardText") or "").lower()
+            if "linkedin member" in pname.lower() or "linkedin member" in card_txt or "/in/unavailable" in href.lower():
+                continue
             pkey = href.lower()
             if not href or pkey in attempted_keys or self.tracker.has_contacted_outreach(
                 company_name=cname, profile_url=href, person_name=pname, user_id=self.user_id
@@ -380,11 +383,27 @@ class FresherOutreachEngine:
                 attempted_keys.add(cand["key"])
                 try:
                     prof_page.goto(cand["href"], wait_until="domcontentloaded", timeout=20000)
+                    if "/in/unavailable" in (getattr(prof_page, "url", "") or "").lower():
+                        continue
                     try:
-                        prof_page.wait_for_selector("main button", timeout=7000)
+                        prof_page.wait_for_selector("main button, main a[href*='custom-invite']", timeout=5000)
                     except Exception:
                         pass
                     self._helper._human_pause(prof_page, 1200, 1900)
+                    try:
+                        main_low = (prof_page.locator("main").first.inner_text(timeout=1200) or "").lower()
+                        if any(
+                            p in main_low
+                            for p in (
+                                "this profile is not available",
+                                "profile isn't available",
+                                "don't have access to this profile",
+                                "profile was not found",
+                            )
+                        ):
+                            continue
+                    except Exception:
+                        pass
                     self._helper._emit_live_frame(prof_page)
                     if not self._helper.click_profile_top_card_connect(prof_page, cand["name"]):
                         continue
@@ -455,24 +474,28 @@ class FresherOutreachEngine:
                         continue
                     aria_lbl = (cand.get_attribute("aria-label", timeout=2000) or "").strip()
                     m_inv = re.match(r"Invite\s+(.+?)\s+to connect", aria_lbl, re.IGNORECASE)
+                    card_info = cand.evaluate(
+                        r"""(el) => {
+                            const card = el.closest('li, div[data-view-name], div[componentkey], div[role="listitem"]') || el.parentElement?.parentElement;
+                            if (!card) return { name: '', href: '', cardText: '' };
+                            const a = card.querySelector('a[href*="/in/"]');
+                            const nameEl = card.querySelector('.org-people-profile-card__profile-title, span[aria-hidden="true"], a[href*="/in/"]');
+                            return {
+                                name: nameEl ? (nameEl.innerText || '').trim().split('\n')[0] : '',
+                                href: a ? a.href.split('?')[0] : '',
+                                cardText: (card.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 200)
+                            };
+                        }"""
+                    )
                     if m_inv:
                         cand_name = m_inv.group(1).strip()
-                        cand_href = ""
+                        cand_href = (card_info.get("href") or "") if isinstance(card_info, dict) else ""
                     else:
-                        card_info = cand.evaluate(
-                            r"""(el) => {
-                                const card = el.closest('li, div[data-view-name], div[componentkey], div[role="listitem"]') || el.parentElement?.parentElement;
-                                if (!card) return { name: '', href: '' };
-                                const a = card.querySelector('a[href*="/in/"]');
-                                const nameEl = card.querySelector('.org-people-profile-card__profile-title, span[aria-hidden="true"], a[href*="/in/"]');
-                                return {
-                                    name: nameEl ? (nameEl.innerText || '').trim().split('\n')[0] : '',
-                                    href: a ? a.href.split('?')[0] : ''
-                                };
-                            }"""
-                        )
-                        cand_name = (card_info.get("name") or "").strip() or "Colleague"
-                        cand_href = card_info.get("href") or ""
+                        cand_name = ((card_info.get("name") or "").strip() if isinstance(card_info, dict) else "") or "Colleague"
+                        cand_href = (card_info.get("href") or "") if isinstance(card_info, dict) else ""
+                    card_txt = (card_info.get("cardText") or "") if isinstance(card_info, dict) else ""
+                    if "linkedin member" in cand_name.lower() or "linkedin member" in card_txt.lower() or "/in/unavailable" in cand_href.lower():
+                        continue
 
                     cand_key = cand_href or (cand_name.lower() if cand_name != "Colleague" else f"colleague::{role_tier}::{idx}")
                     if cand_key in attempted_keys or self.tracker.has_contacted_outreach(
@@ -528,9 +551,13 @@ class FresherOutreachEngine:
                 target_btn.click(timeout=3000)
                 self._helper._human_pause(page, 700, 1200)
 
-                if "/in/" in (page.url or ""):
-                    consecutive_failures += 1
-                    break
+                if "/in/" in (page.url or "") and "custom-invite" not in (page.url or "").lower():
+                    try:
+                        page.go_back(wait_until="domcontentloaded", timeout=10000)
+                        self._helper._human_pause(page, 700, 1100)
+                    except Exception:
+                        break
+                    continue
 
                 sent_this, hard_stop = self._handle_connect_modal(
                     page,

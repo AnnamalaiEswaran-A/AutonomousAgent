@@ -1809,24 +1809,28 @@ Return STRICT JSON ONLY:
                         continue
                     aria_lbl = (cand.get_attribute("aria-label", timeout=2000) or "").strip()
                     m_inv = re.match(r"Invite\s+(.+?)\s+to connect", aria_lbl, re.IGNORECASE)
+                    card_info = cand.evaluate(
+                        r"""(el) => {
+                            const card = el.closest('li, div[data-view-name], div[componentkey], div[role="listitem"]') || el.parentElement?.parentElement;
+                            if (!card) return { name: '', href: '', cardText: '' };
+                            const a = card.querySelector('a[href*="/in/"]');
+                            const nameEl = card.querySelector('.org-people-profile-card__profile-title, span[aria-hidden="true"], a[href*="/in/"]');
+                            return {
+                                name: nameEl ? (nameEl.innerText || '').trim().split('\n')[0] : '',
+                                href: a ? a.href.split('?')[0] : '',
+                                cardText: (card.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 200)
+                            };
+                        }"""
+                    )
                     if m_inv:
                         cand_name = m_inv.group(1).strip()
-                        cand_href = ""
+                        cand_href = (card_info.get("href") or "") if isinstance(card_info, dict) else ""
                     else:
-                        card_info = cand.evaluate(
-                            r"""(el) => {
-                                const card = el.closest('li, div[data-view-name], div[componentkey], div[role="listitem"]') || el.parentElement?.parentElement;
-                                if (!card) return { name: '', href: '' };
-                                const a = card.querySelector('a[href*="/in/"]');
-                                const nameEl = card.querySelector('.org-people-profile-card__profile-title, span[aria-hidden="true"], a[href*="/in/"]');
-                                return {
-                                    name: nameEl ? (nameEl.innerText || '').trim().split('\n')[0] : '',
-                                    href: a ? a.href.split('?')[0] : ''
-                                };
-                            }"""
-                        )
-                        cand_name = (card_info.get("name") or "").strip() or "Colleague"
-                        cand_href = card_info.get("href") or ""
+                        cand_name = ((card_info.get("name") or "").strip() if isinstance(card_info, dict) else "") or "Colleague"
+                        cand_href = (card_info.get("href") or "") if isinstance(card_info, dict) else ""
+                    card_txt = (card_info.get("cardText") or "") if isinstance(card_info, dict) else ""
+                    if "linkedin member" in cand_name.lower() or "linkedin member" in card_txt.lower() or "/in/unavailable" in cand_href.lower():
+                        continue
                     cand_key = cand_href or (cand_name.lower() if cand_name != "Colleague" else f"colleague::{role_cat}::{idx}")
                     if cand_key in attempted_keys:
                         continue
@@ -1877,8 +1881,12 @@ Return STRICT JSON ONLY:
                 self._human_pause(page, 700, 1200)
 
                 if "/in/" in (page.url or "") and "custom-invite" not in (page.url or "").lower():
-                    consecutive_failures += 1
-                    break
+                    try:
+                        page.go_back(wait_until="domcontentloaded", timeout=10000)
+                        self._human_pause(page, 700, 1100)
+                    except Exception:
+                        break
+                    continue
 
                 def _reopen_card_btn(btn=target_btn) -> None:
                     btn.scroll_into_view_if_needed(timeout=2000)
@@ -2098,12 +2106,12 @@ Return STRICT JSON ONLY:
                         const rect = a.getBoundingClientRect();
                         if (rect.left > 860) continue;
                         const href = (a.href || '').split('?')[0].replace(/\/+$/, '');
-                        if (!href.includes('/in/') || seen.has(href.toLowerCase())) continue;
+                        if (!href.includes('/in/') || /\/in\/unavailable/i.test(href) || seen.has(href.toLowerCase())) continue;
                         const txt = (a.innerText || '').trim().split('\n')[0].replace(/\s*•.*$/, '').trim();
-                        if (!txt || txt.length > 70 || /post|comment|react/i.test(txt)) continue;
+                        if (!txt || txt.length > 70 || /post|comment|react/i.test(txt) || /linkedin\s*member/i.test(txt)) continue;
                         const card = a.closest('li, div[data-view-name], div[componentkey], div[role="listitem"]') || a.parentElement?.parentElement;
                         const cardTxt = card ? (card.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 180) : '';
-                        if (/\bPending\b|\b1st\b/.test(cardTxt)) continue;
+                        if (/\bPending\b|\b1st\b|\bLinkedIn\s+Member\b/i.test(cardTxt)) continue;
                         seen.add(href.toLowerCase());
                         out.push({ name: txt, href, cardText: cardTxt });
                     }
@@ -2181,6 +2189,9 @@ Return STRICT JSON ONLY:
         for item in raw_profiles:
             href = str(item.get("href") or "").strip()
             pname = str(item.get("name") or "").strip() or "Colleague"
+            card_txt = str(item.get("cardText") or "").lower()
+            if "linkedin member" in pname.lower() or "linkedin member" in card_txt or "/in/unavailable" in href.lower():
+                continue
             pkey = href.lower()
             if not href or pkey in attempted_keys:
                 continue
@@ -2207,11 +2218,27 @@ Return STRICT JSON ONLY:
                 checked += 1
                 try:
                     prof_page.goto(cand["href"], wait_until="domcontentloaded", timeout=15000)
+                    if "/in/unavailable" in (getattr(prof_page, "url", "") or "").lower():
+                        continue
                     try:
                         prof_page.wait_for_selector("main button, main a[href*='custom-invite']", timeout=5000)
                     except Exception:
                         pass
                     self._human_pause(prof_page, 900, 1400)
+                    try:
+                        main_low = (prof_page.locator("main").first.inner_text(timeout=1200) or "").lower()
+                        if any(
+                            p in main_low
+                            for p in (
+                                "this profile is not available",
+                                "profile isn't available",
+                                "don't have access to this profile",
+                                "profile was not found",
+                            )
+                        ):
+                            continue
+                    except Exception:
+                        pass
                     self._emit_live_frame(prof_page)
                     if not self.click_profile_top_card_connect(prof_page, cand["name"]):
                         consecutive_failures += 1

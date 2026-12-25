@@ -1865,6 +1865,90 @@ def test_referral_note_quota_fallback_custom_invite_and_fast_fail(tmp_path):
     assert any("keywords=Software+Engineer" in u and "in+india" not in u for u in visited_urls)
 
 
+def test_referral_skips_linkedin_member_and_tries_next_employee(tmp_path):
+    """If the first member is 'LinkedIn Member' or an unavailable profile, skip it and invite the next real employee."""
+    import threading
+    from unittest.mock import MagicMock
+
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.logging_utils import RunRecorder
+
+    db = JobTrackerDB(tmp_path / "li_member.db")
+    prof = JobProfile(keywords="Software Engineer", enable_referrals=True, referrals_per_company=3)
+    hunter = PlaywrightJobHunter(
+        profile=prof,
+        tracker=db,
+        llm=MagicMock(),
+        recorder=RunRecorder.create(tmp_path / "runs", "LIMemberTest"),
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        user_id="usr_lm",
+        profile_dir=tmp_path / "pw_lm",
+    )
+
+    # 1) Inline card loop: card 0 is 'LinkedIn Member', card 1 is 'Priya Nair'
+    lm_btn = MagicMock()
+    lm_btn.is_visible.return_value = True
+    lm_btn.get_attribute.return_value = "Invite LinkedIn Member to connect"
+    lm_btn.evaluate.return_value = {"name": "LinkedIn Member", "href": "", "cardText": "LinkedIn Member • Software Engineer"}
+
+    real_btn = MagicMock()
+    real_btn.is_visible.return_value = True
+    real_btn.get_attribute.return_value = "Invite Priya Nair to connect"
+    real_btn.evaluate.return_value = {"name": "Priya Nair", "href": "https://www.linkedin.com/in/priya-nair", "cardText": "Priya Nair"}
+
+    btn_group = MagicMock()
+    btn_group.count.return_value = 2
+    btn_group.nth.side_effect = lambda i: lm_btn if i == 0 else real_btn
+
+    page = MagicMock()
+    page.url = "https://www.linkedin.com/company/acme/people/"
+    page.locator.side_effect = lambda sel: btn_group if "Invite " in sel else MagicMock(count=MagicMock(return_value=0))
+    hunter._send_referral_connect_modal = MagicMock(return_value=(True, False))
+
+    sent, weekly = hunter._invite_from_current_page(
+        page, "HR / Recruiter", "Acme", "Software Engineer", 1, set(), 9999999999.0
+    )
+    assert sent == 1
+    assert weekly is False
+    lm_btn.click.assert_not_called()
+    real_btn.click.assert_called_once()
+
+    # 2) Profile-link fallback: 5 'LinkedIn Member'/unavailable profiles before 'Ananya Rao' -> still reaches Ananya
+    people_page = MagicMock()
+    people_page.evaluate.return_value = [
+        {"name": "LinkedIn Member", "href": "https://www.linkedin.com/in/unavailable", "cardText": "LinkedIn Member"},
+        {"name": "Hidden 1", "href": "https://www.linkedin.com/in/hidden-1", "cardText": "Hidden 1"},
+        {"name": "Hidden 2", "href": "https://www.linkedin.com/in/hidden-2", "cardText": "Hidden 2"},
+        {"name": "Hidden 3", "href": "https://www.linkedin.com/in/hidden-3", "cardText": "Hidden 3"},
+        {"name": "Hidden 4", "href": "https://www.linkedin.com/in/hidden-4", "cardText": "Hidden 4"},
+        {"name": "Ananya Rao", "href": "https://www.linkedin.com/in/ananya-rao", "cardText": "Engineering Manager"},
+    ]
+    prof_tab = MagicMock()
+    prof_tab.url = "https://www.linkedin.com/in/ananya-rao"
+    main_loc = MagicMock()
+    main_loc.first.inner_text.side_effect = [
+        "This profile is not available",
+        "This profile is not available",
+        "This profile is not available",
+        "This profile is not available",
+        "Ananya Rao Engineering Manager",
+    ]
+    prof_tab.locator.return_value = main_loc
+    people_page.context.new_page.return_value = prof_tab
+
+    hunter.click_profile_top_card_connect = MagicMock(return_value=True)
+    hunter._send_referral_connect_modal = MagicMock(return_value=(True, False))
+
+    sent2, weekly2 = hunter._invite_referrals_via_profiles(
+        people_page, "Managers / Lead", "Acme", "Software Engineer", 1, set(), 9999999999.0
+    )
+    assert sent2 == 1
+    assert weekly2 is False
+    hunter.click_profile_top_card_connect.assert_called_once_with(prof_tab, "Ananya Rao")
+
+
 
 
 
