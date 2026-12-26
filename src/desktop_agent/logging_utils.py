@@ -173,6 +173,8 @@ def format_tool_call_human(name: str, args: dict[str, Any]) -> str:
         return f'Recorded {args.get("status", "applied")} job: {args.get("job_title", "")} at {args.get("company", "")} ({args.get("platform", "")})'
     if name == "record_referral_sent":
         return f'Recorded referral request to {args.get("person_name", "")} ({args.get("role_category", "")}) at {args.get("company", "")}'
+    if name == "record_finding":
+        return f'Saved finding: {str(args.get("note", ""))[:140]}'
     if name == "finish_task":
         return f"Finished ({args.get('status', 'done')}): {args.get('summary', '')}"
     return f"{name}: {args}"
@@ -223,6 +225,10 @@ def format_event_human(ev: dict[str, Any]) -> Optional[str]:
         return f'You answered: "{ev.get("answer", "")}"'
     if etype == "stopped":
         return f"Stopped: {ev.get('reason', '')}"
+    if etype == "meta_reflection":
+        return f"Meta-Reasoner (Step {step}): {ev.get('reason', '')}"
+    if etype == "finding_recorded":
+        return f"Finding saved: {ev.get('finding', '')}"
     if etype == "run_finished":
         return f"Completed ({ev.get('status', '')}): {ev.get('summary', '')}"
     return None

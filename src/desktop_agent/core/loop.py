@@ -11,7 +11,9 @@ from typing import Any, Callable, Optional
 
 from desktop_agent.actions.registry import TOOL_DEFINITIONS, ToolExecutionContext, execute_tool
 from desktop_agent.config import AppConfig
+from desktop_agent.core.critic import ActionCritic
 from desktop_agent.core.memory import ConversationMemory
+from desktop_agent.core.planner import TaskPlan, build_heuristic_plan, generate_task_plan
 from desktop_agent.core.safety import SafetyController, StallDetector
 from desktop_agent.llm.base import BaseLLMClient, ChatTurn, ToolResultMessage
 from desktop_agent.logging_utils import RunRecorder
@@ -46,10 +48,22 @@ Cloud Linux Desktop Environment:
 - Note: `run_powershell` executes standard Linux `bash` commands in this environment — do not pass PowerShell cmdlets like `Start-Process` or `Get-Process`."""
 
 
-def _build_system_prompt() -> str:
+_DEEP_REASONING_ADDENDUM = """
+
+Deep Reasoning & Anti-Loop Protocol:
+- Before EVERY tool call, briefly reason in your response text: state (1) what is currently on screen, (2) why this action advances the active milestone, and (3) what concrete change you expect to observe afterward.
+- Prefer reliable high-leverage methods (`run_powershell`/scripts, `Ctrl+L` URL navigation, `record_finding`) over repeated blind coordinate clicks.
+- Whenever you collect accounts, URLs, answers, or intermediate data, save them immediately with `record_finding(note=...)` so findings persist across steps.
+- If the previous step had NO visible effect or a Focus Guard / stall warning appears, DO NOT retry the same coordinates — switch strategy immediately."""
+
+
+def _build_system_prompt(deep_reasoning: bool = True) -> str:
+    prompt = SYSTEM_PROMPT
     if sys.platform != "win32":
-        return SYSTEM_PROMPT + _LINUX_ADDENDUM
-    return SYSTEM_PROMPT
+        prompt = prompt + _LINUX_ADDENDUM
+    if deep_reasoning:
+        prompt = prompt + _DEEP_REASONING_ADDENDUM
+    return prompt
 
 
 EventCallback = Callable[[dict[str, Any]], None]
@@ -67,9 +81,11 @@ class DesktopAgentRunner:
         on_event: Optional[EventCallback] = None,
         ask_user_callback: Optional[Callable[[str], str]] = None,
         job_tracker: Any = None,
+        planner_llm: Optional[BaseLLMClient] = None,
     ):
         self.config = config
         self.llm = llm
+        self.planner_llm = planner_llm
         self.safety = safety
         self.recorder = recorder
         self.on_event = on_event
@@ -112,6 +128,8 @@ class DesktopAgentRunner:
         elements: list[uia.UIElement],
         stall_warning: Optional[str] = None,
         capture_err: Optional[str] = None,
+        task_plan: Optional[TaskPlan] = None,
+        working_summary: str = "",
     ) -> str:
         win_desc = (
             f"{active_win.title!r} (process={active_win.process_name}, hwnd={active_win.hwnd}, rect={list(active_win.rect)})"
@@ -128,6 +146,10 @@ class DesktopAgentRunner:
             f"Screenshot size: {size_desc}",
             f"Active window: {win_desc}",
         ]
+        if task_plan is not None and step == 1:
+            lines.append(task_plan.format_for_context())
+        if working_summary:
+            lines.append(working_summary)
         if elements:
             lines.append("Interactive UI elements (use click_ui_element with ID):")
             for el in elements[:45]:
@@ -151,10 +173,12 @@ class DesktopAgentRunner:
             threshold=self.config.agent.stall_threshold,
             max_try=self.config.agent.max_try,
         )
+        critic = ActionCritic()
         ctx = ToolExecutionContext(
             confirm_callback=self.safety.approve_action,
             ask_user_callback=self.ask_user_callback,
             job_tracker=self.job_tracker,
+            working_memory=memory.working,
         )
 
         self._emit("run_started", 0, task=task, mode=self.config.agent.mode, model=self.config.llm.model)
@@ -164,7 +188,9 @@ class DesktopAgentRunner:
         steps_taken = 0
         empty_tool_tries = 0
         pending_stall_warning: Optional[str] = None
-        sys_prompt = _build_system_prompt()
+        deep_mode = bool(getattr(self.config.agent, "deep_reasoning", True))
+        sys_prompt = _build_system_prompt(deep_reasoning=deep_mode)
+        default_max_steps = max(0, int(getattr(self.config.agent, "max_steps", 0) or 0))
 
         display_cm: Any = contextlib.nullcontext(None)
         if sys.platform != "win32" and not (os.environ.get("DISPLAY") or "").strip():
@@ -173,10 +199,24 @@ class DesktopAgentRunner:
             display_cm = linux_xvfb_display(start_openbox=True, expose_vnc=False)
 
         xvfb_info = display_cm.__enter__()
+        task_plan: Optional[TaskPlan] = None
+        prev_step_tool: Optional[str] = None
+        prev_step_res: dict[str, Any] = {}
+        prev_hash: str = "no-screen"
+        prev_win: Optional[windows.WindowInfo] = None
+        last_tool_ok = False
+        finish_rejections = 0
         try:
             if isinstance(xvfb_info, dict):
                 windows.set_x_display(xvfb_info.get("env", {}).get("DISPLAY"))
-            for step in itertools.count(1):
+
+            if self.planner_llm is None:
+                task_plan = build_heuristic_plan(task, max_steps=default_max_steps)
+
+            step_budget = task_plan.max_steps if task_plan else default_max_steps
+            step = 0
+            while step_budget <= 0 or step < step_budget:
+                step += 1
                 steps_taken = step
                 if self.safety.check_failsafe() or not self.safety.wait_if_paused():
                     status = "stopped"
@@ -187,6 +227,26 @@ class DesktopAgentRunner:
                 capture, active_win, elements, capture_err = self._observe()
                 ctx.latest_capture = capture
                 ctx.latest_elements = elements
+
+                if step == 1 and task_plan is None:
+                    task_plan = generate_task_plan(
+                        self.planner_llm,
+                        task,
+                        active_window_title=active_win.title if active_win else "",
+                        capture_bytes=capture.image_bytes if capture is not None else None,
+                        is_windows=(sys.platform == "win32"),
+                        default_max_steps=default_max_steps,
+                    )
+                    step_budget = task_plan.max_steps
+                    if task_plan.subgoals:
+                        ctx.plan_steps = task_plan.to_plan_steps()
+                        self._emit("plan_updated", 0, steps=ctx.plan_steps, rationale=task_plan.rationale)
+
+                cur_hash = capture.raw_hash if capture is not None else "no-screen"
+                if prev_step_tool is not None and deep_mode:
+                    memory.working.last_action_delta = critic.evaluate_step_delta(
+                        prev_step_tool, prev_step_res, prev_hash, cur_hash, prev_win, active_win
+                    )
 
                 shot_rel = (
                     self.recorder.save_screenshot(step, capture.image_bytes, suffix="obs")
@@ -201,6 +261,8 @@ class DesktopAgentRunner:
                     elements=elements,
                     stall_warning=pending_stall_warning,
                     capture_err=capture_err,
+                    task_plan=task_plan if deep_mode else None,
+                    working_summary=memory.working.format_summary() if deep_mode else "",
                 )
                 pending_stall_warning = None
 
@@ -259,6 +321,9 @@ class DesktopAgentRunner:
                             ),
                         )
                     )
+                    prev_step_tool = None
+                    prev_hash = cur_hash
+                    prev_win = active_win
                     continue
 
                 empty_tool_tries = 0
@@ -271,31 +336,83 @@ class DesktopAgentRunner:
                         self.recorder.finish(status=status, summary=summary, steps_taken=steps_taken)
                         return {"status": status, "summary": summary, "steps": steps_taken, "run_dir": str(self.recorder.run_dir)}
 
-                    try:
-                        result = execute_tool(tc.name, tc.arguments, ctx)
-                    except Exception as exc:
-                        result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                    result: dict[str, Any]
+                    guard_ok = True
+                    guard_msg: Optional[str] = None
+                    if deep_mode:
+                        guard_ok, guard_msg = critic.check_target_window(tc.name, tc.arguments, active_win, task_plan, task)
+                        if not guard_ok and task_plan and task_plan.target_window_hints:
+                            for hint in task_plan.target_window_hints:
+                                refocused = windows.focus_window(title_substring=hint)
+                                if refocused is not None:
+                                    active_win = refocused
+                                    guard_ok, guard_msg = critic.check_target_window(tc.name, tc.arguments, active_win, task_plan, task)
+                                    if guard_ok:
+                                        break
+
+                    if not guard_ok:
+                        result = {"ok": False, "error": guard_msg or "Blocked by Focus Guard."}
+                        memory.working.record_failure(result["error"])
+                    else:
+                        try:
+                            result = execute_tool(tc.name, tc.arguments, ctx)
+                        except Exception as exc:
+                            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+                    if tc.name == "finish_task" and ctx.finished and deep_mode and finish_rejections < 1:
+                        fin_ok, fin_msg = critic.verify_completion(
+                            status=ctx.finish_status,
+                            summary=ctx.finish_summary,
+                            task=task,
+                            plan=task_plan,
+                            findings=memory.working.findings,
+                            steps_taken=steps_taken,
+                            last_tool_ok=last_tool_ok,
+                        )
+                        if not fin_ok:
+                            finish_rejections += 1
+                            ctx.finished = False
+                            ctx.finish_status = ""
+                            ctx.finish_summary = ""
+                            result = {"ok": False, "error": fin_msg or "Completion check failed."}
+                            memory.working.record_failure(result["error"])
 
                     self._emit("tool_result", step, tool=tc.name, args=tc.arguments, result=result)
                     tool_results.append(ToolResultMessage(call_id=tc.id, name=tc.name, output=result))
+                    prev_step_tool = tc.name
+                    prev_step_res = result
+                    if result.get("ok") and tc.name != "finish_task":
+                        last_tool_ok = True
+                    elif not result.get("ok"):
+                        memory.working.record_failure(f"{tc.name}: {result.get('error') or result.get('stderr') or 'failed'}")
 
                     if tc.name == "update_plan":
                         self._emit("plan_updated", step, steps=ctx.plan_steps)
+                    elif tc.name == "record_finding" and result.get("ok"):
+                        self._emit("finding_recorded", step, finding=result.get("finding", ""))
                     elif tc.name in {"record_job_application", "record_referral_sent"} and result.get("ok"):
                         self._emit("job_tracked", step, tool=tc.name, detail=result)
 
                     stall_msg = stall_detector.record(
-                        capture.raw_hash if capture is not None else "no-screen",
+                        cur_hash,
                         tc.name,
                         tc.arguments,
                         ok=bool(result.get("ok", True)),
                     )
                     if stall_msg and not ctx.finished:
-                        pending_stall_warning = stall_msg
+                        memory.working.record_failure(stall_msg)
+                        self._emit("meta_reflection", step, reason=stall_msg)
+                        pending_stall_warning = (
+                            f"{stall_msg}\nMETA-REFLECTION REQUIRED: Stop repeating the previous action sequence. "
+                            "Diagnose why it had no effect and pivot to a better tool/path "
+                            "(e.g., Ctrl+L URL bar, run_powershell/bash script, record_finding, focus_window, or ask_user)."
+                        )
 
                     if ctx.finished or stall_detector.should_abort:
                         break
 
+                prev_hash = cur_hash
+                prev_win = active_win
                 memory.append(ChatTurn(role="tool", tool_results=tool_results))
 
                 if ctx.finished:
@@ -313,6 +430,11 @@ class DesktopAgentRunner:
                     break
 
                 time.sleep(self.config.agent.action_delay_seconds)
+            else:
+                if status == "failed" and not ctx.finished:
+                    status = "stopped"
+                    summary = f"Reached step budget limit ({step_budget} steps) without completion."
+                    self._emit("stopped", steps_taken, reason=summary)
         finally:
             windows.set_x_display(None)
             try:

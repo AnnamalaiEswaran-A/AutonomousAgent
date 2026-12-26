@@ -26,6 +26,7 @@ class ToolExecutionContext:
     confirm_callback: Optional[Callable[[str, dict[str, Any]], bool]] = None
     ask_user_callback: Optional[Callable[[str], str]] = None
     job_tracker: Any = None
+    working_memory: Any = None
     plan_steps: list[dict[str, str]] = field(default_factory=list)
     finished: bool = False
     finish_status: str = ""
@@ -335,6 +336,21 @@ TOOL_DEFINITIONS: list[ToolDefinition] = [
         },
     ),
     ToolDefinition(
+        name="record_finding",
+        description=(
+            "Save an important verified fact, account handle, URL, or intermediate result into persistent "
+            "working memory so it is never lost across steps."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "note": {"type": "string", "description": "Concrete finding or extracted data to retain."},
+                "category": {"type": "string", "default": "", "description": "Optional short label (e.g. 'account', 'url', 'fact')."},
+            },
+            "required": ["note"],
+        },
+    ),
+    ToolDefinition(
         name="finish_task",
         description="Mark the task complete (or failed if impossible) and provide a clear summary of what was verified.",
         parameters={
@@ -544,6 +560,18 @@ def execute_tool(name: str, args: dict[str, Any], ctx: ToolExecutionContext) -> 
             status=str(args.get("status", "sent")),
         )
         return {"ok": True, "referral_id": ref_id, "company": args.get("company"), "person_name": args.get("person_name")}
+
+    if name == "record_finding":
+        note = str(args.get("note", "")).strip()
+        category = str(args.get("category", "")).strip()
+        if not note:
+            return {"ok": False, "error": "note is required."}
+        entry = (
+            ctx.working_memory.add_finding(note, category=category)
+            if ctx.working_memory is not None
+            else (f"[{category}] {note}" if category else note)
+        )
+        return {"ok": True, "finding": entry}
 
     if name == "finish_task":
         ctx.finished = True

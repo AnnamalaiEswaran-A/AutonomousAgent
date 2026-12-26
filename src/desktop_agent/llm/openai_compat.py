@@ -134,4 +134,9 @@ class OpenAICompatClient(BaseLLMClient):
                     arguments=args,
                 )
             )
-        return LLMResponse(text=(choice.content or "").strip(), tool_calls=calls)
+        text_out = (choice.content or "").strip()
+        if not text_out:
+            rc = getattr(choice, "reasoning_content", None)
+            if isinstance(rc, str) and rc.strip():
+                text_out = rc.strip()
+        return LLMResponse(text=text_out, tool_calls=calls)

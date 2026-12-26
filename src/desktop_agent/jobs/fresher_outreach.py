@@ -273,7 +273,9 @@ class FresherOutreachEngine:
                 used_note = False
                 note_txt = ""
             else:
-                back_btn = modal.locator("button[aria-label='Back'], button:has-text('Back')").first
+                back_btn = modal.locator(
+                    "button[aria-label='Back'], button:has-text('Back'), button:text-is('Cancel')"
+                ).first
                 if back_btn.count() > 0 and back_btn.is_visible():
                     back_btn.click(timeout=2000)
                     page.wait_for_timeout(300)
@@ -343,16 +345,18 @@ class FresherOutreachEngine:
         if not raw_profiles:
             return 0, False
 
-        # Prioritize Founders/CTOs/CEOs/Managers/Leads/Engineers before unrelated listings
-        def _priority(item: dict[str, Any]) -> int:
+        # Prioritize Founders/CTOs/CEOs/Managers/Leads/Engineers before unrelated listings, and Follow cards before Message
+        def _priority(item: dict[str, Any]) -> tuple[int, int]:
             ct = str(item.get("cardText") or "").lower()
+            act = str(item.get("action") or "").lower()
+            msg_tie = 1 if act == "message" else 0
             if any(w in ct for w in ("founder", "co-founder", "cto", "ceo")):
-                return 0
+                return (0, msg_tie)
             if any(w in ct for w in ("manager", "lead", "head", "director", "vp")):
-                return 1
+                return (1, msg_tie)
             if any(w in ct for w in ("engineer", "developer", "building", "intern", "hr", "recruit")):
-                return 2
-            return 3
+                return (2, msg_tie)
+            return (3, msg_tie)
 
         candidates: list[dict[str, Any]] = []
         for item in sorted(raw_profiles, key=_priority):
@@ -521,9 +525,8 @@ class FresherOutreachEngine:
                 try:
                     show_more = page.locator("button:has-text('Show more results'):visible").first
                     if show_more.count() > 0 and show_more.is_visible():
-                        show_more.scroll_into_view_if_needed(timeout=2000)
-                        show_more.click(timeout=3000)
-                        loaded_more = True
+                        if self._helper._click_locator_robust(page, show_more):
+                            loaded_more = True
                     else:
                         scroll_info = page.evaluate(
                             "() => { const prev = window.scrollY; window.scrollBy(0, 750); return { moved: window.scrollY > prev, y: window.scrollY }; }"
@@ -533,9 +536,8 @@ class FresherOutreachEngine:
                         elif "/search/results/people/" in (getattr(page, "url", "") or ""):
                             next_pg = page.locator("button[aria-label='Next']:visible").first
                             if next_pg.count() > 0 and next_pg.is_visible() and next_pg.is_enabled():
-                                next_pg.scroll_into_view_if_needed(timeout=2000)
-                                next_pg.click(timeout=3000)
-                                loaded_more = True
+                                if self._helper._click_locator_robust(page, next_pg):
+                                    loaded_more = True
                 except Exception:
                     loaded_more = False
                 if not loaded_more:
@@ -546,9 +548,10 @@ class FresherOutreachEngine:
             scroll_attempts = 0
             attempted_keys.add(btn_key)
 
+            pending_before = self._helper._count_pending_buttons(page)
             try:
-                target_btn.scroll_into_view_if_needed(timeout=3000)
-                target_btn.click(timeout=3000)
+                if not self._helper._click_locator_robust(page, target_btn):
+                    raise TimeoutError(f"Could not click Connect button for {person_name}")
                 self._helper._human_pause(page, 700, 1200)
 
                 if "/in/" in (page.url or "") and "custom-invite" not in (page.url or "").lower():
@@ -565,8 +568,30 @@ class FresherOutreachEngine:
                     person_name,
                     role_tier,
                     prof_url,
-                    reopen_fn=lambda b=target_btn: b.click(timeout=3000),
+                    reopen_fn=lambda b=target_btn: self._helper._click_locator_robust(page, b),
                 )
+                if not sent_this and not hard_stop:
+                    inst_sent, inst_weekly = self._helper._confirm_instant_connect_pending(
+                        page, person_name, clicked_btn=target_btn, pending_before=pending_before
+                    )
+                    if inst_weekly:
+                        return sent_now, True
+                    if inst_sent:
+                        self.tracker.record_fresher_outreach(
+                            company_name=cname,
+                            person_name=person_name,
+                            role_tier=role_tier,
+                            profile_url=prof_url,
+                            note_used="",
+                            sent_with_note=False,
+                            status="sent",
+                            user_id=self.user_id,
+                        )
+                        self._log(
+                            f"Sent connection request (direct Connect without note) to {person_name} ({role_tier}) at {cname}",
+                            event_type="fresher_tracked",
+                        )
+                        sent_this = True
                 if hard_stop:
                     return sent_now, True
                 if sent_this:
@@ -575,8 +600,9 @@ class FresherOutreachEngine:
                 else:
                     consecutive_failures += 1
                 self._helper._human_pause(page, 1200, 2200)
-            except Exception:
+            except Exception as exc:
                 consecutive_failures += 1
+                self._log(f"Startup Outreach Connect attempt failed for {person_name} ({cname}): {exc}")
                 self._helper._dismiss_linkedin_modal(page)
                 continue
 

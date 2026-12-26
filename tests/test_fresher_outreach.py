@@ -836,3 +836,69 @@ def test_fresher_outreach_reports_skipped_when_people_tab_missing(tmp_path, monk
     out = engine.run_once()
     assert out == {"companies_processed": 0, "companies_skipped": 1, "invites_sent": 0}
     assert db.list_funded_companies(user_id="u_skip")[0]["status"] == "skipped"
+
+
+def test_fresher_outreach_handles_instant_connect_pending_and_intercepted_click(tmp_path):
+    class _DummyLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(text="ok")
+
+    db = JobTrackerDB(tmp_path / "inst_fo.db")
+    rec = RunRecorder.create(tmp_path / "runs", "InstFresherTest")
+    engine = FresherOutreachEngine(
+        profile=JobProfile(keywords="Python"),
+        outreach_cfg=FresherOutreachConfig(outreach_mode="auto", requests_per_company=2),
+        tracker=db,
+        llm=_DummyLLM(),
+        recorder=rec,
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        user_id="usr_inst_fo",
+        profile_dir=tmp_path / "pw_inst_fo",
+    )
+
+    state = {"clicked": False}
+    conn_btn = MagicMock()
+    conn_btn.is_visible.return_value = True
+    conn_btn.get_attribute.return_value = "Invite Rhea Kapoor to connect"
+
+    def _btn_eval(js, *_a):
+        if "scrollIntoView" in js:
+            return None
+        if "!el || !el.isConnected" in js:
+            return state["clicked"]
+        return {"name": "Rhea Kapoor", "href": "https://www.linkedin.com/in/rhea-kapoor", "cardText": "Founder"}
+
+    # Simulate normal click timing out under sticky header, recovered by force=True
+    conn_btn.evaluate.side_effect = _btn_eval
+    conn_btn.click.side_effect = [TimeoutError("sticky header"), state.__setitem__("clicked", True)]
+
+    btn_group = MagicMock()
+    btn_group.count.return_value = 1
+    btn_group.nth.return_value = conn_btn
+
+    pend_btn = MagicMock()
+    pend_btn.get_attribute.return_value = "Pending, click to withdraw invitation sent to Rhea Kapoor"
+    pend_group = MagicMock()
+    pend_group.count.side_effect = lambda: 1 if state["clicked"] else 0
+    pend_group.nth.return_value = pend_btn
+
+    empty_loc = MagicMock(count=MagicMock(return_value=0), first=MagicMock(count=MagicMock(return_value=0)))
+    page = MagicMock()
+    page.url = "https://www.linkedin.com/company/zapcloud/people/"
+    page.locator.side_effect = lambda sel: (
+        btn_group if "Invite " in sel else (pend_group if "Pending" in sel else empty_loc)
+    )
+    engine._handle_connect_modal = MagicMock(return_value=(False, False))
+
+    sent, hard_stop = engine._invite_from_page(
+        page, {"company_name": "ZapCloud AI"}, "Founder / CTO / CEO", 1, set(), 9999999999.0
+    )
+    assert sent == 1
+    assert hard_stop is False
+    logs = db.list_fresher_outreach_logs("ZapCloud AI", user_id="usr_inst_fo")
+    assert len(logs) == 1
+    assert logs[0]["person_name"] == "Rhea Kapoor"
+    assert logs[0]["sent_with_note"] is False
+

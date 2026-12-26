@@ -139,3 +139,92 @@ def test_agent_loop_exits_after_max_try_when_stuck(tmp_path, monkeypatch):
     result = runner.run("Stuck test")
     assert result["status"] == "stuck"
     assert result["steps"] == 3  # step 1..2 triggers try 1/2, step 3 triggers try 2/2 -> exits
+
+
+def test_deep_reasoning_planner_focus_guard_findings_and_completion_gate(tmp_path, monkeypatch):
+    """Verify Layer 1 planner, Layer 2 record_finding, Layer 3 focus guard & completion gate, and max_steps."""
+    from types import SimpleNamespace
+    from desktop_agent.perception import windows
+
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 360), color=(30, 40, 50)).save(buf, format="JPEG")
+    fake_bytes = buf.getvalue()
+
+    monkeypatch.setattr(
+        screen,
+        "capture_screen",
+        lambda **_kw: ScreenCapture(
+            image_bytes=fake_bytes,
+            raw_hash="h_deep",
+            image_width=640,
+            image_height=360,
+            native_width=1920,
+            native_height=1080,
+            origin_x=0,
+            origin_y=0,
+        ),
+    )
+
+    # Active window starts in Antigravity IDE (host window), then refocuses Chrome when asked
+    win_state = {"win": windows.WindowInfo(hwnd=1, title="AutonomousAgent - Antigravity IDE", pid=10, process_name="Antigravity.exe", rect=(0, 0, 1000, 800))}
+    monkeypatch.setattr(windows, "get_active_window", lambda: win_state["win"])
+    monkeypatch.setattr(windows, "focus_window", lambda **_kw: None)
+
+    class _PlannerLLM(BaseLLMClient):
+        def generate(self, system_prompt, messages, tools):
+            return LLMResponse(
+                text='{"preferred_strategy":"browser_visual","target_window_hints":["Chrome"],"subgoals":["Open target","Extract list","Verify"],"completion_criteria":"Findings recorded","max_steps":12,"rationale":"Avoid wrong window"}'
+            )
+
+    class _ExecLLM(BaseLLMClient):
+        def __init__(self):
+            self.n = 0
+
+        def generate(self, system_prompt, messages, tools):
+            self.n += 1
+            if self.n == 1:
+                # Try typing into host Antigravity IDE -> should be blocked by Focus Guard!
+                return LLMResponse(
+                    text="Typing into browser",
+                    tool_calls=[ToolCall(id="t1", name="type_text", arguments={"text": "bad stray keystrokes"})],
+                )
+            if self.n == 2:
+                # Premature finish saying unable -> rejected once by Completion Verifier
+                win_state["win"] = windows.WindowInfo(hwnd=2, title="Grok - Google Chrome", pid=20, process_name="chrome.exe", rect=(0, 0, 1000, 800))
+                return LLMResponse(
+                    text="Giving up",
+                    tool_calls=[ToolCall(id="t2", name="finish_task", arguments={"status": "success", "summary": "Unable to complete"})],
+                )
+            if self.n == 3:
+                return LLMResponse(
+                    text="Saving finding",
+                    tool_calls=[ToolCall(id="t3", name="record_finding", arguments={"note": "@sample_account", "category": "account"})],
+                )
+            return LLMResponse(
+                text="Done cleanly",
+                tool_calls=[ToolCall(id="t4", name="finish_task", arguments={"status": "success", "summary": "Extracted @sample_account cleanly."})],
+            )
+
+    cfg = AppConfig()
+    cfg.agent.action_delay_seconds = 0.0
+    cfg.perception.include_uia_tree = False
+    cfg.logging.runs_dir = str(tmp_path / "runs")
+    cfg.safety.corner_failsafe = False
+
+    recorder = RunRecorder.create(cfg.logging.runs_dir, task="Extract accounts in Chrome")
+    safety = SafetyController(cfg.agent, cfg.safety)
+    runner = DesktopAgentRunner(
+        config=cfg,
+        llm=_ExecLLM(),
+        planner_llm=_PlannerLLM(),
+        safety=safety,
+        recorder=recorder,
+    )
+    res = runner.run("Extract accounts in Chrome")
+    assert res["status"] == "success"
+    events = load_run_events(recorder.run_dir)
+    tool_results = [e for e in events if e.get("type") == "tool_result"]
+    assert "FOCUS GUARD" in str(tool_results[0]["result"].get("error", ""))
+    assert "Completion rejected" in str(tool_results[1]["result"].get("error", ""))
+    assert any(e.get("type") == "finding_recorded" and "@sample_account" in e.get("finding", "") for e in events)
+    assert any(e.get("type") == "plan_updated" for e in events)

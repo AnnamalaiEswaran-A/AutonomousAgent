@@ -90,10 +90,30 @@ class StallDetector:
             stall_reason = (
                 f"REPEATED FAILURES: The last {self.threshold} tool calls failed."
             )
-        elif len(hashes) == 1 and self.threshold >= 2 and len(self.history) >= self.threshold + 1:
-            last_n = {h for h, _, _ in self.history[-(self.threshold + 1) :]}
-            if len(last_n) == 1:
-                stall_reason = "VISUAL STALL: The screen has not changed over the last several actions."
+        else:
+            # Catch repeating multi-step cycles (A->B->A->B or A->B->C->A->B->C) before generic visual stall
+            hist_sigs = [s for _, s, _ in self.history]
+            hist_hashes = [h for h, _, _ in self.history]
+            for period in (2, 3, 4):
+                if len(hist_sigs) >= period * 2:
+                    tail_a = hist_sigs[-period:]
+                    tail_b = hist_sigs[-period * 2 : -period]
+                    if tail_a == tail_b and not all(s.startswith(("scroll:", "wait:")) for s in tail_a):
+                        if len(set(hist_hashes[-period * 2 :])) <= max(2, period):
+                            stall_reason = (
+                                f"CYCLE DETECTED: Repeating a {period}-step action loop "
+                                f"({', '.join(s.split(':', 1)[0] for s in tail_a)}) without reaching your goal."
+                            )
+                            break
+            if stall_reason is None and len(hashes) == 1 and self.threshold >= 2 and len(self.history) >= self.threshold + 1:
+                last_n = {h for h, _, _ in self.history[-(self.threshold + 1) :]}
+                if len(last_n) == 1:
+                    stall_reason = "VISUAL STALL: The screen has not changed over the last several actions."
+            if stall_reason is None and len(self.history) >= max(6, self.threshold * 2):
+                recent_w = self.history[-6:]
+                uniq_h = {h for h, _, _ in recent_w}
+                if len(uniq_h) <= 2 and any(not s.startswith(("scroll:", "wait:")) for _, s, _ in recent_w):
+                    stall_reason = "NO-PROGRESS STREAK: 6 consecutive actions left the screen almost unchanged."
 
         if stall_reason is None:
             return None

@@ -4,7 +4,7 @@ llm:
   # Supported providers: "gemini", "openai", "ollama", "anthropic"
   # Note: AI_PROVIDER, AI_BASE_URL, AI_API_KEY, AI_MODEL in .env override these defaults when set.
   provider: "openai"
-  model: "qwen.qwen3-vl-235b-a22b-instruct"
+  model: "moonshotai.kimi-k2.5"
   base_url: "https://bedrock-mantle.ap-southeast-2.api.aws/v1"
   vision: true
   temperature: 0.1
@@ -15,10 +15,12 @@ agent:
   # "supervised" = prompts before destructive shell/file actions
   mode: "autonomous"
   max_try: 5
+  max_steps: 0
   action_delay_seconds: 0.35
   max_visual_history: 3
   stall_threshold: 3
   enable_planning: true
+  deep_reasoning: true
 
 perception:
   # Resize captured screenshots to max_width for fast/cheap VLM inference

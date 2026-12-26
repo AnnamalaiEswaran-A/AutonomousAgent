@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 class LLMConfig(BaseModel):
     provider: Literal["gemini", "openai", "ollama", "anthropic"] = "openai"
-    model: str = "qwen.qwen3-vl-235b-a22b-instruct"
+    model: str = "moonshotai.kimi-k2.5"
     base_url: Optional[str] = "https://bedrock-mantle.ap-southeast-2.api.aws/v1"
     vision: bool = True
     temperature: float = 0.1
@@ -23,10 +23,13 @@ class LLMConfig(BaseModel):
 class AgentConfig(BaseModel):
     mode: Literal["autonomous", "supervised"] = "autonomous"
     max_try: int = 5
+    max_steps: int = 0  # 0 = unlimited (run nonstop until done or stopped)
     action_delay_seconds: float = 0.35
     max_visual_history: int = 3
     stall_threshold: int = 3
     enable_planning: bool = True
+    deep_reasoning: bool = True
+    planner_model: Optional[str] = None
 
 
 class PerceptionConfig(BaseModel):

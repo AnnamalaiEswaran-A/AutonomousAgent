@@ -1428,11 +1428,14 @@ RULES:
         return _is_checked()
 
     def _click_locator_robust(self, page: Page, loc: Any) -> bool:
-        """Click via Playwright normal click, then force click, then raw mouse coordinates if intercepted."""
+        """Center-scroll (avoids sticky header interception) and click via normal, force, mouse, or JS fallback."""
         try:
-            loc.scroll_into_view_if_needed(timeout=2000)
+            loc.evaluate("el => el && el.scrollIntoView({block: 'center', inline: 'nearest'})")
         except Exception:
-            pass
+            try:
+                loc.scroll_into_view_if_needed(timeout=2000)
+            except Exception:
+                pass
         try:
             loc.click(timeout=3500)
             return True
@@ -1445,12 +1448,74 @@ RULES:
             pass
         try:
             box = loc.bounding_box()
-            if box and box["width"] > 0 and box["height"] > 0:
+            if isinstance(box, dict) and box.get("width", 0) > 0 and box.get("height", 0) > 0:
                 page.mouse.click(box["x"] + min(18.0, box["width"] / 2.0), box["y"] + box["height"] / 2.0)
                 return True
         except Exception:
             pass
+        try:
+            loc.evaluate("el => el && el.click()")
+            return True
+        except Exception:
+            pass
         return False
+
+    def _count_pending_buttons(self, page: Page) -> int:
+        """Count visible Pending/withdraw invitation controls on the current page."""
+        try:
+            cnt = page.locator("button:text-is('Pending'), button[aria-label*='Pending' i]").count()
+            return cnt if isinstance(cnt, int) else 0
+        except Exception:
+            return 0
+
+    def _confirm_instant_connect_pending(
+        self,
+        page: Page,
+        person_name: str,
+        clicked_btn: Any = None,
+        pending_before: int = 0,
+    ) -> tuple[bool, bool]:
+        """Verify LinkedIn SDUI instant-Connect (no modal opened; button flipped to Pending).
+
+        Returns `(sent_without_modal, weekly_hit)`.
+        """
+        cur_url = (getattr(page, "url", "") or "").lower()
+        if "/login" in cur_url or "/authwall" in cur_url or "/checkpoint" in cur_url:
+            return False, False
+        try:
+            body_txt = (page.locator("body").inner_text(timeout=1200) or "").lower()
+            if "weekly invitation limit" in body_txt or "reached the weekly" in body_txt:
+                self._log("LinkedIn weekly invitation limit reached — stopping referrals safely.")
+                return False, True
+        except Exception:
+            pass
+
+        if clicked_btn is not None:
+            try:
+                changed = clicked_btn.evaluate(
+                    "el => !el || !el.isConnected || /pending|withdraw/i.test(((el.innerText||'') + ' ' + (el.getAttribute('aria-label')||'')))"
+                )
+                if changed is True and self._count_pending_buttons(page) > pending_before:
+                    return True, False
+            except Exception:
+                pass
+
+        tokens = [t.lower().strip(".") for t in (person_name or "").split() if len(t.strip(".")) >= 2]
+        if tokens:
+            try:
+                pend_loc = page.locator("button[aria-label*='Pending' i]")
+                p_cnt = pend_loc.count()
+                if isinstance(p_cnt, int) and p_cnt > 0:
+                    for pi in range(min(p_cnt, 30)):
+                        aria = (pend_loc.nth(pi).get_attribute("aria-label", timeout=500) or "").lower()
+                        if "pending" in aria and tokens[0] in aria:
+                            return True, False
+            except Exception:
+                pass
+
+        if self._count_pending_buttons(page) > pending_before:
+            return True, False
+        return False, False
 
     def _check_control(self, page: Page, scope: Any, el_id: str = "", label: str = "", fallback_idx: int = 0) -> bool:
         """Check custom/hidden checkboxes (like LinkedIn 'I consent') via check(), label click, mouse click, and JS fallback."""
@@ -1863,9 +1928,8 @@ Return STRICT JSON ONLY:
                         elif "/search/results/people/" in (getattr(page, "url", "") or ""):
                             next_pg = page.locator("button[aria-label='Next']:visible").first
                             if next_pg.count() > 0 and next_pg.is_visible() and next_pg.is_enabled():
-                                next_pg.scroll_into_view_if_needed(timeout=2000)
-                                next_pg.click(timeout=3000)
-                                loaded_more = True
+                                if self._click_locator_robust(page, next_pg):
+                                    loaded_more = True
                 except Exception:
                     loaded_more = False
                 if not loaded_more:
@@ -1875,9 +1939,10 @@ Return STRICT JSON ONLY:
             scroll_attempts = 0
             attempted_keys.add(btn_key)
 
+            pending_before = self._count_pending_buttons(page)
             try:
-                target_btn.scroll_into_view_if_needed(timeout=3000)
-                target_btn.click(timeout=3000)
+                if not self._click_locator_robust(page, target_btn):
+                    raise TimeoutError(f"Could not click Connect button for {person_name}")
                 self._human_pause(page, 700, 1200)
 
                 if "/in/" in (page.url or "") and "custom-invite" not in (page.url or "").lower():
@@ -1889,8 +1954,7 @@ Return STRICT JSON ONLY:
                     continue
 
                 def _reopen_card_btn(btn=target_btn) -> None:
-                    btn.scroll_into_view_if_needed(timeout=2000)
-                    btn.click(timeout=3000)
+                    self._click_locator_robust(page, btn)
 
                 sent_this, weekly_hit = self._send_referral_connect_modal(
                     page,
@@ -1902,6 +1966,27 @@ Return STRICT JSON ONLY:
                     is_external=is_external,
                     reopen_fn=_reopen_card_btn,
                 )
+                if not sent_this and not weekly_hit:
+                    inst_sent, inst_weekly = self._confirm_instant_connect_pending(
+                        page, person_name, clicked_btn=target_btn, pending_before=pending_before
+                    )
+                    if inst_weekly:
+                        return sent_now, True
+                    if inst_sent:
+                        self.tracker.record_referral(
+                            company=company_name,
+                            person_name=person_name,
+                            role_category=role_cat,
+                            job_title=job_title,
+                            profile_url=prof_url,
+                            status="sent",
+                            user_id=self.user_id,
+                        )
+                        self._log(
+                            f"Sent referral request (direct Connect) to {person_name} ({role_cat}) at {company_name}",
+                            event_type="job_tracked",
+                        )
+                        sent_this = True
                 if "custom-invite" in (getattr(page, "url", "") or "").lower():
                     try:
                         page.go_back(wait_until="domcontentloaded", timeout=10000)
@@ -1915,9 +2000,11 @@ Return STRICT JSON ONLY:
                     consecutive_failures = 0
                 else:
                     consecutive_failures += 1
+                    self._log(f"Referral modal/Pending check did not confirm for {person_name} at {company_name}.")
                 self._human_pause(page, 700, 1200)
-            except Exception:
+            except Exception as exc:
                 consecutive_failures += 1
+                self._log(f"Referral Connect attempt failed for {person_name} ({company_name}): {exc}")
                 self._dismiss_linkedin_modal(page)
                 continue
 
@@ -2044,7 +2131,9 @@ Return STRICT JSON ONLY:
                 send_no_note.click(timeout=3000)
                 sent_this = True
             else:
-                back_btn = modal.locator("button[aria-label='Back'], button:has-text('Back')").first
+                back_btn = modal.locator(
+                    "button[aria-label='Back'], button:has-text('Back'), button:text-is('Cancel')"
+                ).first
                 if back_btn.count() > 0 and back_btn.is_visible():
                     back_btn.click(timeout=2000)
                     page.wait_for_timeout(300)
@@ -2108,12 +2197,23 @@ Return STRICT JSON ONLY:
                         const href = (a.href || '').split('?')[0].replace(/\/+$/, '');
                         if (!href.includes('/in/') || /\/in\/unavailable/i.test(href) || seen.has(href.toLowerCase())) continue;
                         const txt = (a.innerText || '').trim().split('\n')[0].replace(/\s*•.*$/, '').trim();
-                        if (!txt || txt.length > 70 || /post|comment|react/i.test(txt) || /linkedin\s*member/i.test(txt)) continue;
+                        if (
+                            !txt
+                            || txt.length > 70
+                            || /post|comment|react/i.test(txt)
+                            || /linkedin\s*member/i.test(txt)
+                            || /^\d+\s+employee/i.test(txt)
+                            || /\battended\b|mutual\s+connection|connections?\s+follow/i.test(txt)
+                        ) continue;
                         const card = a.closest('li, div[data-view-name], div[componentkey], div[role="listitem"]') || a.parentElement?.parentElement;
                         const cardTxt = card ? (card.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 180) : '';
                         if (/\bPending\b|\b1st\b|\bLinkedIn\s+Member\b/i.test(cardTxt)) continue;
+                        const cardBtns = card ? [...card.querySelectorAll('button, a')].map(b => ((b.innerText||'') + ' ' + (b.getAttribute('aria-label')||'')).toLowerCase()) : [];
+                        let action = 'other';
+                        if (cardBtns.some(t => /\bfollow\b/.test(t) && !/following/.test(t))) action = 'follow';
+                        else if (cardBtns.some(t => /\bmessage\b/.test(t))) action = 'message';
                         seen.add(href.toLowerCase());
-                        out.push({ name: txt, href, cardText: cardTxt });
+                        out.push({ name: txt, href, cardText: cardTxt, action });
                     }
                     return out.slice(0, 20);
                 }"""
@@ -2142,18 +2242,19 @@ Return STRICT JSON ONLY:
                     continue
                 if first_tok and len(first_tok) >= 2 and aria and "invite " in aria and first_tok not in aria:
                     continue
-                dbtn.scroll_into_view_if_needed(timeout=2000)
-                dbtn.click(timeout=3000)
-                return True
+                if self._click_locator_robust(prof_page, dbtn):
+                    return True
             except Exception:
                 continue
 
         more_btn = prof_page.locator("main button:visible").filter(has_text=re.compile(r"^\s*More\s*$")).first
         if more_btn.count() == 0:
-            more_btn = prof_page.locator("main button[aria-label='More actions']:visible").first
+            more_btn = prof_page.locator(
+                "main button[aria-label='More actions']:visible, main button[aria-label='More']:visible"
+            ).first
         if more_btn.count() > 0 and more_btn.is_visible():
-            more_btn.scroll_into_view_if_needed(timeout=2000)
-            more_btn.click(timeout=3000)
+            if not self._click_locator_robust(prof_page, more_btn):
+                return False
             prof_page.wait_for_timeout(700)
             menu_conn = prof_page.locator(
                 "[role='menu'] [aria-label^='Invite ']:visible, "
@@ -2165,8 +2266,7 @@ Return STRICT JSON ONLY:
                 "div.artdeco-dropdown__content li:has-text('Connect'):visible"
             ).first
             if menu_conn.count() > 0 and menu_conn.is_visible():
-                menu_conn.click(timeout=3000)
-                return True
+                return self._click_locator_robust(prof_page, menu_conn)
         return False
 
     def _invite_referrals_via_profiles(
@@ -2190,12 +2290,16 @@ Return STRICT JSON ONLY:
             href = str(item.get("href") or "").strip()
             pname = str(item.get("name") or "").strip() or "Colleague"
             card_txt = str(item.get("cardText") or "").lower()
+            action = str(item.get("action") or "other").lower()
             if "linkedin member" in pname.lower() or "linkedin member" in card_txt or "/in/unavailable" in href.lower():
                 continue
             pkey = href.lower()
             if not href or pkey in attempted_keys:
                 continue
-            candidates.append({"name": pname, "href": href, "key": pkey})
+            candidates.append({"name": pname, "href": href, "key": pkey, "action": action})
+
+        # Prioritize Follow/other profiles over Message cards (frequently 1st-degree or already Pending)
+        candidates.sort(key=lambda c: 0 if c.get("action") == "follow" else (1 if c.get("action") == "other" else 2))
 
         if not candidates:
             return 0, False
@@ -2203,6 +2307,7 @@ Return STRICT JSON ONLY:
         sent_now = 0
         consecutive_failures = 0
         checked = 0
+        skipped_pending = 0
         prof_page = None
         try:
             prof_page = page.context.new_page()
@@ -2210,6 +2315,7 @@ Return STRICT JSON ONLY:
                 if (
                     sent_now >= remaining_limit
                     or consecutive_failures >= 4
+                    or skipped_pending >= 8
                     or self.stop_event.is_set()
                     or time.monotonic() > deadline
                 ):
@@ -2241,6 +2347,13 @@ Return STRICT JSON ONLY:
                         pass
                     self._emit_live_frame(prof_page)
                     if not self.click_profile_top_card_connect(prof_page, cand["name"]):
+                        try:
+                            pc = prof_page.locator("main button[aria-label*='Pending' i], main button:text-is('Pending')").count()
+                            if isinstance(pc, int) and pc > 0:
+                                skipped_pending += 1
+                                continue
+                        except Exception:
+                            pass
                         consecutive_failures += 1
                         continue
                     self._human_pause(prof_page, 600, 1000)
@@ -2262,8 +2375,9 @@ Return STRICT JSON ONLY:
                     if weekly_hit:
                         return sent_now, True
                     self._human_pause(prof_page, 900, 1500)
-                except Exception:
+                except Exception as exc:
                     consecutive_failures += 1
+                    self._log(f"Profile referral failed for {cand['name']} ({company_name}): {exc}")
                     self._dismiss_linkedin_modal(prof_page)
                     continue
         except Exception:

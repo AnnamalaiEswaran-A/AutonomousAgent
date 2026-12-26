@@ -69,3 +69,49 @@ def test_memory_prunes_old_screenshots():
     assert ctx[1].image_bytes is None
     assert ctx[2].image_bytes == b"img3"
     assert ctx[3].image_bytes == b"img4"
+
+
+def test_stall_detector_catches_multi_step_cycles():
+    sd = StallDetector(threshold=3, max_try=2)
+    # 3-step cycle A -> B -> C repeated twice even when screen hashes oscillate (h1 -> h2 -> h3 -> h1 -> h2 -> h3)
+    actions = [
+        ("h1", "click", {"x": 900, "y": 510}),
+        ("h2", "click", {"x": 900, "y": 680}),
+        ("h3", "click", {"x": 550, "y": 610}),
+        ("h1", "click", {"x": 900, "y": 510}),
+        ("h2", "click", {"x": 900, "y": 680}),
+        ("h3", "click", {"x": 550, "y": 610}),
+    ]
+    alerts = [sd.record(h, t, a, ok=True) for h, t, a in actions]
+    assert any(m and "CYCLE DETECTED" in m for m in alerts)
+
+
+def test_working_memory_tracks_findings_and_failures():
+    from desktop_agent.core.memory import WorkingMemory
+
+    wm = WorkingMemory()
+    assert wm.add_finding("@dmk_tn", category="account") == "[account] @dmk_tn"
+    assert wm.add_finding("@dmk_tn", category="account") == "[account] @dmk_tn"
+    assert len(wm.findings) == 1
+    wm.record_failure("click (900, 510) produced no change")
+    summary = wm.format_summary()
+    assert "[account] @dmk_tn" in summary
+    assert "no change" in summary
+
+
+def test_long_run_memory_trim_and_unlimited_step_budget():
+    from desktop_agent.core.planner import build_heuristic_plan
+
+    plan = build_heuristic_plan("Open Chrome and run all night")
+    assert plan.max_steps == 0
+    assert "step_budget=unlimited" in plan.format_for_context()
+
+    mem = ConversationMemory(max_visual_history=2, max_text_turns=12)
+    mem.append(ChatTurn(role="user", text="Initial task"))
+    for i in range(25):
+        mem.append(ChatTurn(role="assistant", text=f"a{i}"))
+        mem.append(ChatTurn(role="user", text=f"u{i}"))
+    ctx = mem.build_context_messages()
+    assert ctx[0].role == "user" and "Initial task" in ctx[0].text
+    assert ctx[1].role == "user"
+    assert len(ctx) <= 15

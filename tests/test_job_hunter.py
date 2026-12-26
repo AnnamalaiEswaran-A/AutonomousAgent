@@ -1949,6 +1949,140 @@ def test_referral_skips_linkedin_member_and_tries_next_employee(tmp_path):
     hunter.click_profile_top_card_connect.assert_called_once_with(prof_tab, "Ananya Rao")
 
 
+def test_instant_connect_without_modal_and_center_scroll_fallback(tmp_path):
+    """LinkedIn Company People instant-Connect (flips to Pending with no modal) and intercepted clicks must succeed & record referral."""
+    import threading
+    from unittest.mock import MagicMock
+
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.logging_utils import RunRecorder
+
+    db = JobTrackerDB(tmp_path / "inst_conn.db")
+    prof = JobProfile(keywords="Software Engineer", enable_referrals=True, referrals_per_company=3)
+    hunter = PlaywrightJobHunter(
+        profile=prof,
+        tracker=db,
+        llm=MagicMock(),
+        recorder=RunRecorder.create(tmp_path / "runs", "InstantConnTest"),
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        user_id="usr_ic",
+        profile_dir=tmp_path / "pw_ic",
+    )
+
+    # 1) _click_locator_robust falls back to force=True when normal click times out, after center scroll
+    flaky_btn = MagicMock()
+    flaky_btn.click.side_effect = [TimeoutError("intercepted by header"), None]
+    assert hunter._click_locator_robust(MagicMock(), flaky_btn) is True
+    assert flaky_btn.evaluate.called
+    assert flaky_btn.click.call_count == 2
+    assert flaky_btn.click.call_args_list[1].kwargs.get("force") is True
+
+    # 2) _invite_from_current_page records referral when Connect flips directly to Pending with no dialog
+    conn_btn = MagicMock()
+    conn_btn.is_visible.return_value = True
+    conn_btn.get_attribute.return_value = "Invite Shezan BAIG to connect"
+
+    state = {"clicked": False}
+
+    def _btn_eval(js, *_a):
+        if "scrollIntoView" in js:
+            return None
+        if "!el || !el.isConnected" in js:
+            return state["clicked"]
+        return {"name": "Shezan BAIG", "href": "https://www.linkedin.com/in/shezan-baig", "cardText": "Shezan BAIG"}
+
+    conn_btn.evaluate.side_effect = _btn_eval
+    conn_btn.click.side_effect = lambda **_kw: state.__setitem__("clicked", True)
+
+    btn_group = MagicMock()
+    btn_group.count.return_value = 1
+    btn_group.nth.return_value = conn_btn
+
+    pend_btn = MagicMock()
+    pend_btn.get_attribute.return_value = "Pending, click to withdraw invitation sent to Shezan BAIG"
+    pend_group = MagicMock()
+    pend_group.count.side_effect = lambda: 1 if state["clicked"] else 0
+    pend_group.nth.return_value = pend_btn
+
+    empty_loc = MagicMock(count=MagicMock(return_value=0), first=MagicMock(count=MagicMock(return_value=0)))
+    page = MagicMock()
+    page.url = "https://www.linkedin.com/company/nielsen/people/"
+    page.locator.side_effect = lambda sel: (
+        btn_group
+        if "Invite " in sel
+        else (pend_group if "Pending" in sel else empty_loc)
+    )
+    hunter._send_referral_connect_modal = MagicMock(return_value=(False, False))
+
+    sent, weekly = hunter._invite_from_current_page(
+        page, "HR / Recruiter", "NIELSEN", "Member Technical Staff II", 1, set(), 9999999999.0
+    )
+    assert sent == 1
+    assert weekly is False
+    recs = db.list_referrals("NIELSEN", user_id="usr_ic")
+    assert len(recs) == 1
+    assert recs[0]["person_name"] == "Shezan BAIG"
+
+
+def test_pending_profile_skipped_without_burning_failure_budget_and_follow_sorted_first(tmp_path):
+    """Follow cards are tried before Message cards, and already-Pending profile pages do not burn the 4-failure cap."""
+    import threading
+    from unittest.mock import MagicMock
+
+    from desktop_agent.jobs.playwright_hunter import PlaywrightJobHunter
+    from desktop_agent.logging_utils import RunRecorder
+
+    db = JobTrackerDB(tmp_path / "pend_skip.db")
+    prof = JobProfile(keywords="Software Engineer", enable_referrals=True, referrals_per_company=2)
+    hunter = PlaywrightJobHunter(
+        profile=prof,
+        tracker=db,
+        llm=MagicMock(),
+        recorder=RunRecorder.create(tmp_path / "runs", "PendSkipTest"),
+        stop_event=threading.Event(),
+        on_event=lambda _e: None,
+        ask_user_callback=lambda _q: "done",
+        user_id="usr_ps",
+        profile_dir=tmp_path / "pw_ps",
+    )
+
+    people_page = MagicMock()
+    people_page.evaluate.return_value = [
+        {"name": f"Pend {i}", "href": f"https://www.linkedin.com/in/pend-{i}", "cardText": "Message", "action": "message"}
+        for i in range(5)
+    ] + [
+        {"name": "Akriti Dwivedi", "href": "https://www.linkedin.com/in/akriti-dwivedi", "cardText": "Follow", "action": "follow"}
+    ]
+
+    prof_tab = MagicMock()
+    prof_tab.url = "https://www.linkedin.com/in/akriti-dwivedi"
+    pend_loc = MagicMock(count=MagicMock(return_value=1))
+    main_loc = MagicMock()
+    main_loc.first.inner_text.return_value = "Akriti Dwivedi Talent Acquisition"
+    prof_tab.locator.side_effect = lambda sel: pend_loc if "Pending" in sel else main_loc
+    people_page.context.new_page.return_value = prof_tab
+
+    order_called: list[str] = []
+
+    def _click_top(_p, pname):
+        order_called.append(pname)
+        return pname == "Akriti Dwivedi"
+
+    hunter.click_profile_top_card_connect = MagicMock(side_effect=_click_top)
+    hunter._send_referral_connect_modal = MagicMock(return_value=(True, False))
+
+    sent, weekly = hunter._invite_referrals_via_profiles(
+        people_page, "HR / Recruiter", "NIELSEN", "Member Technical Staff II", 1, set(), 9999999999.0
+    )
+    assert sent == 1
+    assert weekly is False
+    # Follow card ('Akriti Dwivedi') was prioritized first before any 'Message' card
+    assert order_called == ["Akriti Dwivedi"]
+
+
+
 
 
 

@@ -224,7 +224,13 @@ _DESKTOP_HTML = """<!DOCTYPE html>
           </div>
         </div>
         <label>Model</label>
-        <input id="modelInput" value="__DEFAULT_MODEL__" />
+        <input id="modelInput" list="bedrockModelPresets" value="__DEFAULT_MODEL__" />
+        <datalist id="bedrockModelPresets">
+          <option value="moonshotai.kimi-k2.5">moonshotai.kimi-k2.5 (Recommended Vision + Deep Reasoning)</option>
+          <option value="mistral.mistral-large-3-675b-instruct">mistral.mistral-large-3-675b-instruct (Fast Vision)</option>
+          <option value="qwen.qwen3-vl-235b-a22b-instruct">qwen.qwen3-vl-235b-a22b-instruct</option>
+          <option value="zai.glm-5">zai.glm-5 (Text Reasoner)</option>
+        </datalist>
         <div class="row">
           <button id="startBtn" onclick="startTask()">Run Task</button>
           <button id="pauseBtn" class="secondary" onclick="togglePause()">Pause</button>
@@ -3021,6 +3027,11 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 from desktop_agent.logging_utils import RunRecorder
 
                 llm = create_llm_client(run_cfg)
+                planner_llm = llm
+                if getattr(run_cfg.agent, "planner_model", None):
+                    p_cfg = run_cfg.model_copy(deep=True)
+                    p_cfg.llm.model = str(run_cfg.agent.planner_model)
+                    planner_llm = create_llm_client(p_cfg)
                 recorder = RunRecorder.create(
                     runs_root=run_cfg.logging.runs_dir,
                     task=req.task,
@@ -3031,6 +3042,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 runner = DesktopAgentRunner(
                     config=run_cfg,
                     llm=llm,
+                    planner_llm=planner_llm if getattr(run_cfg.agent, "deep_reasoning", True) else None,
                     safety=safety,
                     recorder=recorder,
                     on_event=_on_event,
